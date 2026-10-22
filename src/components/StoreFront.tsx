@@ -2,17 +2,15 @@ import React, { useState, useMemo } from 'react';
 import { useStore } from '../context/StoreContext';
 import { Header } from './Header';
 import { Footer } from './Footer';
-import { CategoryFilter } from './CategoryFilter';
+import { FolderMenu } from './FolderMenu';
 import { ProductCard } from './ProductCard';
 import { ProductCustomizeModal } from './ProductCustomizeModal';
-import { CategoryType, Product } from '../types';
+import { Product } from '../types';
 import { SizeKey } from '../utils/productSizes';
 import heroPinkDrink from '../assets/images/hero-pink-drink.png';
 import {
-  Search,
   ArrowRight,
   ShoppingBag,
-  Coffee,
 } from 'lucide-react';
 
 export const StoreFront: React.FC = () => {
@@ -23,35 +21,11 @@ export const StoreFront: React.FC = () => {
     cartTotal = 0,
     setIsCartOpen,
     products = [],
-    features = [],
     addToCart,
   } = useStore();
 
-  const [searchQuery, setSearchQuery] = useState('');
-  const [selectedCategory, setSelectedCategory] = useState<CategoryType | 'all'>('all');
   const [customizingProduct, setCustomizingProduct] = useState<Product | null>(null);
   const [customizingInitialSize, setCustomizingInitialSize] = useState<SizeKey | undefined>(undefined);
-
-  const filteredProducts = useMemo(() => {
-    const safeProducts = Array.isArray(products) ? products : [];
-    return safeProducts.filter((product) => {
-      // 1. Category Filter
-      const matchesCategory =
-        selectedCategory === 'all' || product.category === selectedCategory;
-
-      // 2. Search Query (Bilingual & Multi-field)
-      const q = searchQuery.trim().toLowerCase();
-      const matchesSearch =
-        !q ||
-        (product.name_en && product.name_en.toLowerCase().includes(q)) ||
-        (product.name_ar && product.name_ar.toLowerCase().includes(q)) ||
-        (product.category && product.category.toLowerCase().includes(q)) ||
-        (product.description_en && product.description_en.toLowerCase().includes(q)) ||
-        (product.description_ar && product.description_ar.toLowerCase().includes(q));
-
-      return matchesCategory && matchesSearch;
-    });
-  }, [products, selectedCategory, searchQuery]);
 
   const bestSellerProducts = useMemo(() => {
     const safeProducts = Array.isArray(products) ? products : [];
@@ -202,99 +176,13 @@ export const StoreFront: React.FC = () => {
           </section>
         )}
 
-        {/* 4. SEARCH & 19-CATEGORY MENU SECTION */}
-        <section id="menu-section" className="py-10 px-4 sm:px-6 max-w-7xl w-full mx-auto space-y-6">
-          {/* Section Heading */}
-          <div className="text-center sm:text-left space-y-1">
-            <h2
-              className="text-2xl sm:text-3xl font-black text-[#2B140E]"
-              style={{ fontFamily: language === 'ar' ? "'Cairo', sans-serif" : "'Playfair Display', serif" }}
-            >
-              {language === 'ar' ? 'استكشف قائمة شوكلت هاوس الكاملة' : 'Explore Our Full Cafe Menu'}
-            </h2>
-            <p className="text-xs sm:text-sm text-[#2B140E]/70">
-              {language === 'ar'
-                ? '١٩ قسماً متنوعاً من الشوكولاتة البلجيكية، القهوة المختصة، الوافل، والمشروبات الباردة'
-                : '19 handcrafted categories of pure Belgian chocolate, artisan coffee & treats'}
-            </p>
-          </div>
-
-          {/* Sticky Search & Filter Bar */}
-          <div className="bg-white rounded-2xl border border-[#D4AF37]/30 shadow-xs p-3.5 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
-            {/* Search Input */}
-            <div className="relative flex-1 max-w-md">
-              <input
-                type="text"
-                id="store-search-input"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder={t.searchPlaceholder}
-                className="w-full pl-10 pr-4 py-2.5 rounded-full border border-[#D4AF37]/40 bg-[#FFFBF5] text-xs sm:text-sm text-[#2B140E] placeholder-[#2B140E]/50 focus:outline-hidden focus:border-[#D4AF37] focus:ring-2 focus:ring-[#D4AF37]/20 transition-all"
-              />
-              <Search className="w-4 h-4 text-[#8C6212] absolute left-3.5 top-3" />
-            </div>
-
-            {/* Quick Filter Status */}
-            <div className="flex items-center justify-between sm:justify-end gap-3 text-xs">
-              <span className="text-[#2B140E]/70 font-medium">
-                {filteredProducts.length} {language === 'ar' ? 'صنف متاح' : 'items available'}
-              </span>
-              {selectedCategory !== 'all' && (
-                <button
-                  onClick={() => setSelectedCategory('all')}
-                  className="px-3 py-1.5 rounded-full text-xs font-bold bg-[#D4AF37]/20 text-[#8C6212] hover:bg-[#D4AF37]/30 transition-colors"
-                >
-                  Clear Filter ✕
-                </button>
-              )}
-            </div>
-          </div>
-
-          {/* 19 CATEGORIES FILTER SCROLLER */}
-          <div>
-            <CategoryFilter
-              selectedCategory={selectedCategory}
-              onSelectCategory={setSelectedCategory}
-            />
-          </div>
-
-          {/* DYNAMIC PRODUCTS GRID */}
-          {filteredProducts.length === 0 ? (
-            <div className="py-16 text-center space-y-4 bg-white rounded-3xl border border-[#D4AF37]/20 p-8 shadow-xs">
-              <Coffee className="w-12 h-12 text-[#D4AF37] mx-auto opacity-50" />
-              <h3 className="text-lg font-bold text-[#2B140E]">
-                {language === 'ar' ? 'لم نتمكن من العثور على نتائج' : 'No items match your search'}
-              </h3>
-              <p className="text-xs text-[#2B140E]/70 max-w-sm mx-auto">
-                {language === 'ar'
-                  ? 'جرب البحث بكلمة أخرى أو اختر من الأقسام الـ ١٩ المتاحة في القائمة أعلاه.'
-                  : 'Try adjusting your search terms or browse our 19 categories in the menu bar.'}
-              </p>
-              <button
-                onClick={() => {
-                  setSearchQuery('');
-                  setSelectedCategory('all');
-                }}
-                className="px-6 py-2.5 rounded-full text-xs font-bold bg-[#2B140E] text-[#F7E7A9] hover:bg-[#1A0A06] transition-colors"
-              >
-                {t.allCategories}
-              </button>
-            </div>
-          ) : (
-            <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4 sm:gap-6">
-              {filteredProducts.map((product) => (
-                <ProductCard
-                  key={product.id}
-                  product={product}
-                  onCustomize={(prod, size) => {
-                    setCustomizingProduct(prod);
-                    setCustomizingInitialSize(size);
-                  }}
-                />
-              ))}
-            </div>
-          )}
-        </section>
+        {/* 4. THREE-LEVEL FOLDER-STYLE MENU NAVIGATION (Drinks / Dessert -> Sub-categories -> Products) */}
+        <FolderMenu
+          onCustomizeProduct={(prod, size) => {
+            setCustomizingProduct(prod);
+            setCustomizingInitialSize(size);
+          }}
+        />
       </main>
 
       {/* MOBILE FLOATING CART ACTION BAR */}

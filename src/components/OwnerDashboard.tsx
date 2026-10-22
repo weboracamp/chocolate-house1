@@ -4,6 +4,7 @@ import { Logo } from './Logo';
 import { Product, CategoryType, OrderStatus, SizeLabelType } from '../types';
 import { isPancakesCategory } from '../utils/productSizes';
 import { EXACT_CATEGORIES } from './CategoryFilter';
+import { OWNER_CATEGORY_OPTIONS } from '../config/menuStructure';
 import { SUPABASE_SQL_SCHEMA } from '../lib/supabaseSchema';
 import { supabase } from '../lib/supabase';
 import {
@@ -1792,13 +1793,22 @@ export const OwnerDashboard: React.FC = () => {
                 <select
                   value={formCategory}
                   onChange={(e) => setFormCategory(e.target.value as CategoryType)}
-                  className="w-full px-3 py-2 rounded-xl border border-gray-200 text-xs focus:border-[#D4AF37] focus:outline-hidden"
+                  className="w-full px-3 py-2 rounded-xl border border-gray-200 text-xs focus:border-[#D4AF37] focus:outline-hidden bg-white text-[#2B140E]"
                 >
-                  {EXACT_CATEGORIES.map((c) => (
-                    <option key={c} value={c}>
-                      {c}
-                    </option>
-                  ))}
+                  <optgroup label={language === 'ar' ? '☕ المشروبات (Drinks)' : '☕ Drinks'}>
+                    {OWNER_CATEGORY_OPTIONS.filter((c) => c.group_id === 'drinks').map((c) => (
+                      <option key={c.value} value={c.value}>
+                        {language === 'ar' ? `${c.label_ar} (${c.label_en})` : `${c.label_en} (${c.label_ar})`}
+                      </option>
+                    ))}
+                  </optgroup>
+                  <optgroup label={language === 'ar' ? '🍰 الحلويات (Dessert)' : '🍰 Dessert'}>
+                    {OWNER_CATEGORY_OPTIONS.filter((c) => c.group_id === 'dessert').map((c) => (
+                      <option key={c.value} value={c.value}>
+                        {language === 'ar' ? `${c.label_ar} (${c.label_en})` : `${c.label_en} (${c.label_ar})`}
+                      </option>
+                    ))}
+                  </optgroup>
                 </select>
               </div>
 
