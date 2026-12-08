@@ -129,22 +129,29 @@ export const CartDrawer: React.FC = () => {
                     {language === 'ar' ? item.product_name_ar : item.product_name_en}
                   </h4>
 
-                  {/* Add-ons & Size Tags */}
-                  {item.selected_addons && item.selected_addons.length > 0 && (
+                  {/* Variant & Add-ons Tags */}
+                  {(item.variant_label || (item.selected_addons && item.selected_addons.length > 0)) && (
                     <div className="flex flex-wrap gap-1 mt-1">
-                      {item.selected_addons.map((addon) => (
-                        <span
-                          key={addon.id}
-                          className={`text-[10px] px-1.5 py-0.5 rounded-md font-medium leading-tight ${
-                            addon.category === 'size'
-                              ? 'bg-[#2B140E] text-[#F7E7A9]'
-                              : 'bg-amber-50 text-[#8C6212] border border-[#D4AF37]/30'
-                          }`}
-                        >
-                          {language === 'ar' ? addon.name_ar : addon.name_en}
-                          {addon.price > 0 ? ` (+${addon.price})` : ''}
+                      {item.variant_label && (
+                        <span className="text-[10px] px-1.5 py-0.5 rounded-md font-semibold leading-tight bg-[#2B140E] text-[#F7E7A9]">
+                          {item.variant_label}
                         </span>
-                      ))}
+                      )}
+                      {item.selected_addons
+                        ?.filter((addon) => !(item.variant_label && addon.category === 'size'))
+                        .map((addon) => (
+                          <span
+                            key={addon.id}
+                            className={`text-[10px] px-1.5 py-0.5 rounded-md font-medium leading-tight ${
+                              addon.category === 'size'
+                                ? 'bg-[#2B140E] text-[#F7E7A9]'
+                                : 'bg-amber-50 text-[#8C6212] border border-[#D4AF37]/30'
+                            }`}
+                          >
+                            {language === 'ar' ? addon.name_ar : addon.name_en}
+                            {addon.price > 0 ? ` (+${addon.price})` : ''}
+                          </span>
+                        ))}
                     </div>
                   )}
 

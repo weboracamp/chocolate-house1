@@ -5,7 +5,7 @@ import { Footer } from './Footer';
 import { FolderMenu } from './FolderMenu';
 import { ProductCard } from './ProductCard';
 import { ProductCustomizeModal } from './ProductCustomizeModal';
-import { Product } from '../types';
+import { Product, ProductVariantOption } from '../types';
 import { SizeKey } from '../utils/productSizes';
 import heroPinkDrink from '../assets/images/hero-pink-drink.png';
 import {
@@ -25,7 +25,7 @@ export const StoreFront: React.FC = () => {
   } = useStore();
 
   const [customizingProduct, setCustomizingProduct] = useState<Product | null>(null);
-  const [customizingInitialSize, setCustomizingInitialSize] = useState<SizeKey | undefined>(undefined);
+  const [customizingInitialVariant, setCustomizingInitialVariant] = useState<ProductVariantOption | SizeKey | undefined>(undefined);
 
   const bestSellerProducts = useMemo(() => {
     const safeProducts = Array.isArray(products) ? products : [];
@@ -151,9 +151,9 @@ export const StoreFront: React.FC = () => {
                   <ProductCard
                     key={product.id}
                     product={product}
-                    onCustomize={(prod, size) => {
+                    onCustomize={(prod, variantOrSize) => {
                       setCustomizingProduct(prod);
-                      setCustomizingInitialSize(size);
+                      setCustomizingInitialVariant(variantOrSize);
                     }}
                   />
                 ))}
@@ -178,9 +178,9 @@ export const StoreFront: React.FC = () => {
 
         {/* 4. THREE-LEVEL FOLDER-STYLE MENU NAVIGATION (Drinks / Dessert -> Sub-categories -> Products) */}
         <FolderMenu
-          onCustomizeProduct={(prod, size) => {
+          onCustomizeProduct={(prod, variantOrSize) => {
             setCustomizingProduct(prod);
-            setCustomizingInitialSize(size);
+            setCustomizingInitialVariant(variantOrSize);
           }}
         />
       </main>
@@ -221,15 +221,15 @@ export const StoreFront: React.FC = () => {
         <ProductCustomizeModal
           product={customizingProduct}
           isOpen={!!customizingProduct}
-          initialSize={customizingInitialSize}
+          initialVariant={customizingInitialVariant}
           onClose={() => {
             setCustomizingProduct(null);
-            setCustomizingInitialSize(undefined);
+            setCustomizingInitialVariant(undefined);
           }}
-          onConfirm={(prod, qty, addons, size) => {
-            addToCart(prod, qty, addons, size);
+          onConfirm={(prod, qty, addons, size, variant) => {
+            addToCart(prod, qty, addons, variant ?? size);
             setCustomizingProduct(null);
-            setCustomizingInitialSize(undefined);
+            setCustomizingInitialVariant(undefined);
           }}
           confirmButtonText={language === 'ar' ? 'تأكيد وإضافة للصينية' : 'Confirm & Add to Tray'}
         />

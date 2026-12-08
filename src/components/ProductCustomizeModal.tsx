@@ -1,13 +1,15 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { createPortal } from 'react-dom';
-import { Product, SelectedAddon } from '../types';
+import { Product, ProductVariantOption, SelectedAddon } from '../types';
 import { useStore } from '../context/StoreContext';
-import { X, Plus, Minus, Check, CupSoda, CheckCircle2, Layers } from 'lucide-react';
+import { X, Plus, Minus, Check, CheckCircle2, Layers } from 'lucide-react';
+import { SizeKey } from '../utils/productSizes';
 import {
-  isProductSizeEnabled,
-  getProductSizeLabels,
-  SizeKey,
-} from '../utils/productSizes';
+  getProductVariants,
+  resolveVariantPrice,
+  getVariantLabel,
+  getProductBasePrice,
+} from '../utils/productVariants';
 
 interface ProductCustomizeModalProps {
   product: Product | null;
@@ -17,25 +19,21 @@ interface ProductCustomizeModalProps {
     product: Product,
     quantity: number,
     selectedAddons: SelectedAddon[],
-    selectedSize?: SizeKey
+    selectedSize?: SizeKey,
+    selectedVariant?: ProductVariantOption
   ) => void;
   confirmButtonText?: string;
   initialSize?: SizeKey;
+  initialVariant?: ProductVariantOption | SizeKey;
 }
 
-// 1. SIZE OPTIONS (ONLY for 'Iced coffee' category)
-export const SIZE_OPTIONS = [
-  { id: 'size_cup', name_en: 'Cup', name_ar: 'الكوباية', price: 0, desc_ar: 'السعر العادي للمشروب', desc_en: 'Standard cup' },
-  { id: 'size_can', name_en: 'Can', name_ar: 'كان', price: 20, desc_ar: 'عبوة كان محكمة ومثلجة', desc_en: '+20 EGP' },
-];
-
-// 2. FLAVOR ADD-ONS (Apply to ALL products, multi-select)
+// FLAVOR ADD-ONS (Apply to ALL products, multi-select)
 export const FLAVOR_OPTIONS = [
   { id: 'flavor_vanilla', name_en: 'Vanilla', name_ar: 'فانيليا', price: 15 },
   { id: 'flavor_caramel', name_en: 'Caramel', name_ar: 'كراميل', price: 15 },
 ];
 
-// 3. TOPPING ADD-ONS (Apply to ALL products, multi-select)
+// TOPPING ADD-ONS (Apply to ALL products, multi-select)
 export const TOPPING_OPTIONS = [
   { id: 'topping_condensed_milk', name_en: 'Condensed Milk', name_ar: 'حليب مكثف', price: 20 },
   { id: 'topping_white_chocolate', name_en: 'White Chocolate', name_ar: 'شوكلت وايت', price: 20 },
@@ -48,29 +46,41 @@ export const ProductCustomizeModal: React.FC<ProductCustomizeModalProps> = ({
   onClose,
   onConfirm,
   confirmButtonText,
-  initialSize = 'small',
+  initialSize,
+  initialVariant,
 }) => {
   const { language, t } = useStore();
 
-  const isIcedCoffee = product?.category === 'Iced coffee';
-  const hasSizes = product ? isProductSizeEnabled(product) : false;
-  const sizeLabels = product ? getProductSizeLabels(product) : null;
+  const variants = useMemo(() => getProductVariants(product), [product]);
+  const hasVariants = variants.length > 0;
 
-  // State
-  const [productSizeKey, setProductSizeKey] = useState<SizeKey>(initialSize);
-  const [selectedSizeId, setSelectedSizeId] = useState<string>('size_cup');
+  // Resolve initial variant id from props
+  const resolveInitialVariantId = (): string => {
+    if (!hasVariants) return '';
+    const ref = initialVariant ?? initialSize;
+    if (ref && typeof ref === 'object' && ref.id) {
+      const match = variants.find((v) => v.id === ref.id);
+      if (match) return match.id;
+    }
+    if (ref === 'large' && variants[1]) {
+      return variants[1].id;
+    }
+    return variants[0].id;
+  };
+
+  const [selectedVariantId, setSelectedVariantId] = useState<string>(resolveInitialVariantId);
   const [selectedAddonIds, setSelectedAddonIds] = useState<string[]>([]);
   const [quantity, setQuantity] = useState(1);
 
-  // Reset when a new product is selected
+  // Reset when modal opens or product changes
   useEffect(() => {
     if (isOpen) {
-      setProductSizeKey(initialSize || 'small');
-      setSelectedSizeId('size_cup');
+      setSelectedVariantId(resolveInitialVariantId());
       setSelectedAddonIds([]);
       setQuantity(1);
     }
-  }, [isOpen, initialSize, product?.id]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOpen, product?.id, initialVariant, initialSize]);
 
   // Lock body scroll and handle Escape key dismissal
   useEffect(() => {
@@ -94,70 +104,40 @@ export const ProductCustomizeModal: React.FC<ProductCustomizeModalProps> = ({
 
   if (!isOpen || !product) return null;
 
-  const basePrice = hasSizes
-    ? (productSizeKey === 'large'
-        ? Number(product.price_large) || product.price
-        : Number(product.price_small) || product.price)
-    : (product.discount_price ?? product.price);
+  const activeVariant = hasVariants
+    ? variants.find((v) => v.id === selectedVariantId) || variants[0]
+    : null;
 
-  // Toggle addon
+  const basePrice = activeVariant
+    ? resolveVariantPrice(product, activeVariant)
+    : getProductBasePrice(product);
+
   const toggleAddon = (id: string) => {
     setSelectedAddonIds((prev) =>
       prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
     );
   };
 
-  // Calculate Extra Costs per single item
-  const selectedSizeObj = isIcedCoffee
-    ? SIZE_OPTIONS.find((s) => s.id === selectedSizeId) || SIZE_OPTIONS[0]
-    : null;
-  const sizeCost = selectedSizeObj ? selectedSizeObj.price : 0;
-
   const allAddons = [...FLAVOR_OPTIONS, ...TOPPING_OPTIONS];
-  const toppingsCost = selectedAddonIds.reduce((sum, id) => {
+  const addonCostPerItem = selectedAddonIds.reduce((sum, id) => {
     const opt = allAddons.find((o) => o.id === id);
     return sum + (opt ? opt.price : 0);
   }, 0);
 
-  const addonCostPerItem = sizeCost + toppingsCost;
   const unitFinalPrice = basePrice + addonCostPerItem;
   const totalCost = unitFinalPrice * quantity;
 
-  // Assemble SelectedAddon list
   const getSelectedAddonsList = (): SelectedAddon[] => {
     const list: SelectedAddon[] = [];
-
-    // Size or Pieces Choice
-    if (hasSizes && sizeLabels) {
-      const selectedSizeInfo = productSizeKey === 'large' ? sizeLabels.large : sizeLabels.small;
-      list.push({
-        id: `size_${productSizeKey}`,
-        name: language === 'ar' ? selectedSizeInfo.ar : selectedSizeInfo.en,
-        name_en: selectedSizeInfo.en,
-        name_ar: selectedSizeInfo.ar,
-        price: 0,
-        category: 'size',
-      });
-    }
-
-    if (isIcedCoffee && selectedSizeObj) {
-      list.push({
-        id: selectedSizeObj.id,
-        name: language === 'ar' 
-          ? `${selectedSizeObj.name_ar}${selectedSizeObj.price > 0 ? ` (+${selectedSizeObj.price} ج.م)` : ''}`
-          : `${selectedSizeObj.name_en}${selectedSizeObj.price > 0 ? ` (+${selectedSizeObj.price} EGP)` : ''}`,
-        name_en: selectedSizeObj.name_en,
-        name_ar: selectedSizeObj.name_ar,
-        price: selectedSizeObj.price,
-        category: 'size',
-      });
-    }
 
     FLAVOR_OPTIONS.forEach((flavor) => {
       if (selectedAddonIds.includes(flavor.id)) {
         list.push({
           id: flavor.id,
-          name: language === 'ar' ? `${flavor.name_ar} (+${flavor.price} ج.م)` : `${flavor.name_en} (+${flavor.price} EGP)`,
+          name:
+            language === 'ar'
+              ? `${flavor.name_ar} (+${flavor.price} ج.م)`
+              : `${flavor.name_en} (+${flavor.price} EGP)`,
           name_en: flavor.name_en,
           name_ar: flavor.name_ar,
           price: flavor.price,
@@ -170,7 +150,10 @@ export const ProductCustomizeModal: React.FC<ProductCustomizeModalProps> = ({
       if (selectedAddonIds.includes(topping.id)) {
         list.push({
           id: topping.id,
-          name: language === 'ar' ? `${topping.name_ar} (+${topping.price} ج.م)` : `${topping.name_en} (+${topping.price} EGP)`,
+          name:
+            language === 'ar'
+              ? `${topping.name_ar} (+${topping.price} ج.م)`
+              : `${topping.name_en} (+${topping.price} EGP)`,
           name_en: topping.name_en,
           name_ar: topping.name_ar,
           price: topping.price,
@@ -184,7 +167,15 @@ export const ProductCustomizeModal: React.FC<ProductCustomizeModalProps> = ({
 
   const handleConfirm = () => {
     const addons = getSelectedAddonsList();
-    onConfirm(product, quantity, addons, hasSizes ? productSizeKey : undefined);
+    const legacySize: SizeKey | undefined = activeVariant
+      ? activeVariant.id === 'legacy-large'
+        ? 'large'
+        : activeVariant.id === 'legacy-small'
+        ? 'small'
+        : undefined
+      : undefined;
+
+    onConfirm(product, quantity, addons, legacySize, activeVariant ?? undefined);
     onClose();
   };
 
@@ -225,7 +216,7 @@ export const ProductCustomizeModal: React.FC<ProductCustomizeModalProps> = ({
                 <span className="font-extrabold text-white">
                   {basePrice} {t.priceCurrency}
                 </span>
-                {product.discount_price && (
+                {!hasVariants && product.discount_price && product.discount_price < product.price && (
                   <span className="text-[10px] text-gray-400 line-through">
                     {product.price} {t.priceCurrency}
                   </span>
@@ -246,108 +237,58 @@ export const ProductCustomizeModal: React.FC<ProductCustomizeModalProps> = ({
 
         {/* Scrollable Customization Options */}
         <div className="p-4 sm:p-6 overflow-y-auto space-y-5 flex-1 text-[#2B140E]">
-          {/* 0. PRODUCT SIZE / PIECES SELECTION */}
-          {hasSizes && sizeLabels && (
+          {/* UNIFIED PER-PRODUCT VARIANT OPTIONS (Required single-select when enabled) */}
+          {hasVariants && (
             <div className="space-y-2.5 pb-5 border-b border-[#D4AF37]/20">
               <div className="flex items-center justify-between">
                 <label className="text-xs sm:text-sm font-bold flex items-center gap-2 text-[#2B140E]">
                   <Layers className="w-4 h-4 text-[#D4AF37]" />
-                  <span>{language === 'ar' ? sizeLabels.sectionTitleAr : sizeLabels.sectionTitleEn}</span>
+                  <span>{language === 'ar' ? 'اختر النوع / الحجم' : 'Select Size / Variant'}</span>
                 </label>
                 <span className="text-[10px] px-2 py-0.5 rounded-full bg-[#D4AF37]/20 text-[#8C6212] font-semibold">
-                  {language === 'ar' ? 'حدد الحجم المطلوب' : 'Choose option'}
+                  {language === 'ar' ? 'اختيار مطلوب' : 'Required'}
                 </span>
               </div>
 
-              <div className="grid grid-cols-2 gap-2.5 sm:gap-3">
-                {/* Small / 12 Pieces */}
-                <button
-                  type="button"
-                  id="product-size-small-btn"
-                  onClick={() => setProductSizeKey('small')}
-                  className={`p-3 sm:p-3.5 min-h-[56px] rounded-2xl border text-center flex flex-col items-center justify-between gap-1 transition-all duration-200 cursor-pointer ${
-                    productSizeKey === 'small'
-                      ? 'bg-[#2B140E] text-[#F7E7A9] border-[#D4AF37] shadow-md ring-2 ring-[#D4AF37]/40'
-                      : 'bg-white text-[#2B140E] border-gray-200 hover:border-[#D4AF37]/50 hover:bg-amber-50/40'
-                  }`}
-                >
-                  <div className="flex items-center gap-1.5">
-                    {productSizeKey === 'small' && <Check className="w-3.5 h-3.5 text-[#D4AF37]" />}
-                    <span className="font-bold text-sm">
-                      {language === 'ar' ? sizeLabels.small.ar : sizeLabels.small.en}
-                    </span>
-                  </div>
-                  <span className="text-xs font-bold font-mono text-[#D4AF37]">
-                    {product.price_small} {t.priceCurrency}
-                  </span>
-                </button>
+              <div className={`grid gap-2.5 sm:gap-3 ${variants.length === 1 ? 'grid-cols-1' : 'grid-cols-2'}`}>
+                {variants.map((variant) => {
+                  const isSelected = activeVariant?.id === variant.id;
+                  const resolvedPrice = resolveVariantPrice(product, variant);
+                  const isDelta = variant.price_mode === 'delta' && Number(variant.price_delta) > 0;
 
-                {/* Large / 26 Pieces */}
-                <button
-                  type="button"
-                  id="product-size-large-btn"
-                  onClick={() => setProductSizeKey('large')}
-                  className={`p-3 sm:p-3.5 min-h-[56px] rounded-2xl border text-center flex flex-col items-center justify-between gap-1 transition-all duration-200 cursor-pointer ${
-                    productSizeKey === 'large'
-                      ? 'bg-[#2B140E] text-[#F7E7A9] border-[#D4AF37] shadow-md ring-2 ring-[#D4AF37]/40'
-                      : 'bg-white text-[#2B140E] border-gray-200 hover:border-[#D4AF37]/50 hover:bg-amber-50/40'
-                  }`}
-                >
-                  <div className="flex items-center gap-1.5">
-                    {productSizeKey === 'large' && <Check className="w-3.5 h-3.5 text-[#D4AF37]" />}
-                    <span className="font-bold text-sm">
-                      {language === 'ar' ? sizeLabels.large.ar : sizeLabels.large.en}
-                    </span>
-                  </div>
-                  <span className="text-xs font-bold font-mono text-[#D4AF37]">
-                    {product.price_large} {t.priceCurrency}
-                  </span>
-                </button>
-              </div>
-            </div>
-          )}
-
-          {/* 1. SIZE OPTION (ONLY for 'Iced coffee' category) */}
-          {isIcedCoffee && (
-            <div className="space-y-2.5 pb-5 border-b border-[#D4AF37]/20">
-              <div className="flex items-center justify-between">
-                <label className="text-xs sm:text-sm font-bold flex items-center gap-2 text-[#2B140E]">
-                  <CupSoda className="w-4 h-4 text-[#D4AF37]" />
-                  <span>{language === 'ar' ? 'طريقة التقديم / الحجم' : 'Serving / Size Choice'}</span>
-                  <span className="text-[10px] px-2 py-0.5 rounded-full bg-[#D4AF37]/20 text-[#8C6212] font-semibold">
-                    {language === 'ar' ? 'خاص بالقهوة والمشروبات المثلجة' : 'Iced Drinks Only'}
-                  </span>
-                </label>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 sm:gap-3">
-                {SIZE_OPTIONS.map((size) => {
-                  const isSelected = selectedSizeId === size.id;
                   return (
                     <button
-                      key={size.id}
+                      key={variant.id}
                       type="button"
-                      id={`size-opt-${size.id}`}
-                      onClick={() => setSelectedSizeId(size.id)}
-                      className={`p-3 sm:p-3.5 min-h-[48px] rounded-2xl border text-center flex flex-col items-center justify-between gap-1.5 transition-all duration-200 cursor-pointer ${
+                      id={`product-variant-${variant.id}-btn`}
+                      onClick={() => setSelectedVariantId(variant.id)}
+                      className={`p-3 sm:p-3.5 min-h-[56px] rounded-2xl border text-center flex flex-col items-center justify-between gap-1 transition-all duration-200 cursor-pointer ${
                         isSelected
                           ? 'bg-[#2B140E] text-[#F7E7A9] border-[#D4AF37] shadow-md ring-2 ring-[#D4AF37]/40'
                           : 'bg-white text-[#2B140E] border-gray-200 hover:border-[#D4AF37]/50 hover:bg-amber-50/40'
                       }`}
                     >
-                      <span className="font-bold text-sm">
-                        {language === 'ar' ? size.name_ar : size.name_en}
-                      </span>
-                      <span
-                        className={`text-[11px] font-semibold ${
-                          isSelected ? 'text-gray-300' : 'text-gray-500'
-                        }`}
-                      >
-                        {language === 'ar' ? size.desc_ar : size.desc_en}
-                      </span>
-                      <span className="text-xs font-bold font-mono text-[#D4AF37]">
-                        {size.price === 0 ? (language === 'ar' ? 'السعر العادي' : 'Standard') : `+${size.price} ${t.priceCurrency}`}
-                      </span>
+                      <div className="flex items-center gap-1.5">
+                        {isSelected && <Check className="w-3.5 h-3.5 text-[#D4AF37] shrink-0" />}
+                        <span className="font-bold text-sm">
+                          {getVariantLabel(variant, language)}
+                        </span>
+                      </div>
+
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-xs font-bold font-mono text-[#D4AF37]">
+                          {resolvedPrice} {t.priceCurrency}
+                        </span>
+                        {isDelta && (
+                          <span
+                            className={`text-[10px] font-semibold ${
+                              isSelected ? 'text-[#F7E7A9]/80' : 'text-gray-500'
+                            }`}
+                          >
+                            (+{variant.price_delta})
+                          </span>
+                        )}
+                      </div>
                     </button>
                   );
                 })}
@@ -355,7 +296,7 @@ export const ProductCustomizeModal: React.FC<ProductCustomizeModalProps> = ({
             </div>
           )}
 
-          {/* 2. FLAVOR ADD-ONS (ALL products, multi-select) */}
+          {/* FLAVOR ADD-ONS (ALL products, multi-select) */}
           <div className="space-y-2.5 pb-4 border-b border-[#D4AF37]/20">
             <div className="flex items-center justify-between">
               <label className="text-xs sm:text-sm font-bold flex items-center gap-2 text-[#2B140E]">
@@ -405,7 +346,7 @@ export const ProductCustomizeModal: React.FC<ProductCustomizeModalProps> = ({
             </div>
           </div>
 
-          {/* 3. TOPPING ADD-ONS (ALL products, multi-select) */}
+          {/* TOPPING ADD-ONS (ALL products, multi-select) */}
           <div className="space-y-2.5">
             <div className="flex items-center justify-between">
               <label className="text-xs sm:text-sm font-bold flex items-center gap-2 text-[#2B140E]">
@@ -458,7 +399,6 @@ export const ProductCustomizeModal: React.FC<ProductCustomizeModalProps> = ({
 
         {/* Bottom Bar: Quantity Stepper, Live Price Total & Confirm CTA */}
         <div className="p-4 sm:p-5 bg-white border-t border-[#D4AF37]/25 space-y-3 shrink-0 shadow-lg">
-          {/* Live Price Summary Line */}
           <div className="flex items-center justify-between text-xs sm:text-sm">
             <div className="space-y-0.5">
               <span className="text-gray-500 block">
@@ -508,7 +448,6 @@ export const ProductCustomizeModal: React.FC<ProductCustomizeModalProps> = ({
             </div>
           </div>
 
-          {/* Final Total and Action Button */}
           <button
             type="button"
             id="confirm-customize-add-btn"

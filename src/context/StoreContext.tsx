@@ -20,6 +20,7 @@ import {
   NewsletterSubscriber,
   CashierStaff,
   SelectedAddon,
+  ProductVariantOption,
 } from '../types';
 import { INITIAL_PRODUCTS } from '../data/initialProducts';
 import { INITIAL_FEATURES } from '../data/features';
@@ -27,6 +28,12 @@ import { INITIAL_SITE_CONFIG, INITIAL_TESTIMONIALS, INITIAL_FAQS } from '../data
 import { translations } from '../lib/i18n';
 import { supabase } from '../lib/supabase';
 import { isProductSizeEnabled, isPancakesCategory } from '../utils/productSizes';
+import {
+  getProductVariants,
+  normalizeVariantOptions,
+  resolveVariantPrice,
+  getVariantLabel,
+} from '../utils/productVariants';
 import {
   cachedSupabaseQuery,
   cachedSupabaseMutations,
@@ -83,7 +90,12 @@ interface StoreContextType {
   
   // Cart
   cart: CartItem[];
-  addToCart: (product: Product, quantity?: number, selectedAddons?: SelectedAddon[], selectedSize?: 'small' | 'large') => boolean;
+  addToCart: (
+    product: Product,
+    quantity?: number,
+    selectedAddons?: SelectedAddon[],
+    selectedSizeOrVariant?: 'small' | 'large' | ProductVariantOption
+  ) => boolean;
   removeFromCart: (cartItemIdOrProdId: string) => void;
   updateCartQuantity: (cartItemIdOrProdId: string, quantity: number) => void;
   clearCart: () => void;
@@ -119,7 +131,13 @@ interface StoreContextType {
   exportAndResetShiftReports: () => Promise<{ totalShifts: number; totalSales: number }>;
   
   // Monthly Export & Reset (Owner)
-  exportAndResetMonthlyData: () => Promise<{ bestSeller: Product | null; totalOrders: number; totalSales: number }>;
+  exportAndResetMonthlyData: () => Promise<{
+    bestSeller: Product | null;
+    totalOrders: number;
+    totalSales: number;
+    totalExpensesCount: number;
+    totalExpensesAmount: number;
+  }>;
   
   // Auth
   currentUser: UserProfile | null;
@@ -160,11 +178,27 @@ const REALTIME_TABLES = [
   'products',
   'orders',
   'order_items',
+  'expenses',
   'contact_messages',
   'newsletter_subscribers',
   'shift_reports',
   'cashier_staff',
 ] as const;
+
+function normalizeExpenseRow(row: any): Expense {
+  return {
+    id: row.id,
+    title: row.title || '',
+    category: row.category || 'supplies',
+    amount: Number(row.amount) || 0,
+    notes: row.notes || undefined,
+    cashier_name: row.cashier_name || 'Cashier',
+    staff_name: row.staff_name || undefined,
+    is_archived: Boolean(row.is_archived),
+    created_at: row.created_at,
+    shift_id: row.shift_id || undefined,
+  };
+}
 
 function normalizeProductRow(row: any): Product {
   const hasMultiple = Boolean(row.has_multiple_sizes ?? row.has_sizes);
@@ -173,6 +207,11 @@ function normalizeProductRow(row: any): Product {
     sizeType === 'pieces' ||
     sizeType === 'pancake_pieces' ||
     isPancakesCategory(row.category);
+  const variantOptions = normalizeVariantOptions(row.variant_options);
+  const hasVariants =
+    row.has_variants != null
+      ? Boolean(row.has_variants) && variantOptions.length > 0
+      : undefined;
 
   return {
     id: row.id,
@@ -187,6 +226,8 @@ function normalizeProductRow(row: any): Product {
     image: row.image,
     is_best_seller: Boolean(row.is_best_seller),
     is_new: Boolean(row.is_new),
+    has_variants: hasVariants,
+    variant_options: variantOptions,
     has_multiple_sizes: hasMultiple,
     has_sizes: hasMultiple,
     price_small: row.price_small != null ? Number(row.price_small) : undefined,
@@ -223,6 +264,8 @@ function assembleOrders(ordersData: any[], itemsData: any[] | null): Order[] {
           unit_price: Number(item.unit_price),
           total_price: Number(item.total_price),
           image: item.image,
+          variant_id: item.variant_id || undefined,
+          variant_label: item.variant_label || undefined,
           selected_addons: parsedAddons,
           addon_total: Number(item.addon_total) || 0,
         };
@@ -527,20 +570,27 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
         try {
           // 4. Fetch expenses through caching layer (TTL: 3 mins)
-          const { data: remoteExpenses, error: expErr } = await cachedSupabaseQuery<Expense[]>(
+          const { data: remoteExpenses, fromCache: expensesFromCache, error: expErr } = await cachedSupabaseQuery<Expense[]>(
             'expenses',
             async () => {
               const res = await supabase!
                 .from('expenses')
                 .select('*')
                 .order('created_at', { ascending: false });
-              return { data: res.data as Expense[], error: res.error };
+              return { data: (res.data || []).map(normalizeExpenseRow), error: res.error };
             },
             { table: 'expenses' }
           );
 
-          if (!expErr && remoteExpenses && remoteExpenses.length > 0) {
-            setExpenses(remoteExpenses);
+          if (!expErr && Array.isArray(remoteExpenses)) {
+            setExpenses((prevLocal) => {
+              if (!expensesFromCache) {
+                const remoteMap = new Map(remoteExpenses.map((re) => [re.id, re]));
+                const unsyncedLocal = prevLocal.filter((le) => le.id.startsWith('exp-local-') && !remoteMap.has(le.id));
+                return [...remoteExpenses, ...unsyncedLocal];
+              }
+              return remoteExpenses;
+            });
           }
         } catch (err) {
           console.warn('Error loading expenses from Supabase via cache:', err);
@@ -668,6 +718,27 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       }
     };
 
+    const refetchExpenses = async () => {
+      const { data, error } = await cachedSupabaseQuery<Expense[]>(
+        'expenses',
+        async () => {
+          const res = await client
+            .from('expenses')
+            .select('*')
+            .order('created_at', { ascending: false });
+          return { data: (res.data || []).map(normalizeExpenseRow), error: res.error };
+        },
+        { table: 'expenses', forceRefresh: true }
+      );
+      if (!cancelled && !error && Array.isArray(data)) {
+        setExpenses((prevLocal) => {
+          const remoteMap = new Map(data.map((re) => [re.id, re]));
+          const unsyncedLocal = prevLocal.filter((le) => le.id.startsWith('exp-local-') && !remoteMap.has(le.id));
+          return [...data, ...unsyncedLocal];
+        });
+      }
+    };
+
     const refetchShiftReports = async () => {
       const { data, error } = await cachedSupabaseQuery<ShiftReport[]>(
         'shift_reports',
@@ -745,6 +816,14 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         () => {
           invalidateCache('orders');
           void refetchOrders();
+        }
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'expenses' },
+        () => {
+          invalidateCache('expenses');
+          void refetchExpenses();
         }
       )
       .on(
@@ -1050,7 +1129,9 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const addProduct = async (newProd: Omit<Product, 'id'>): Promise<boolean> => {
     const newId = `prod-${Date.now()}`;
     const now = new Date().toISOString();
-    const hasMultiple = Boolean(newProd.has_multiple_sizes ?? newProd.has_sizes);
+    const normalizedVariants = normalizeVariantOptions(newProd.variant_options);
+    const hasVariants = Boolean(newProd.has_variants && normalizedVariants.length > 0);
+    const hasMultiple = !hasVariants && Boolean(newProd.has_multiple_sizes ?? newProd.has_sizes);
     const rawType = newProd.size_type || newProd.size_label_type;
     const isPieces = rawType === 'pieces' || rawType === 'pancake_pieces' || isPancakesCategory(newProd.category);
     const sizeType = hasMultiple ? (isPieces ? 'pieces' : 'standard') : null;
@@ -1068,6 +1149,8 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     const product: Product = {
       ...newProd,
       id: newId,
+      has_variants: hasVariants,
+      variant_options: hasVariants ? normalizedVariants : [],
       has_multiple_sizes: hasMultiple,
       has_sizes: hasMultiple,
       price_small: priceSmall != null ? priceSmall : undefined,
@@ -1095,6 +1178,8 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           image: product.image,
           is_best_seller: Boolean(product.is_best_seller),
           is_new: Boolean(product.is_new),
+          has_variants: hasVariants,
+          variant_options: hasVariants ? normalizedVariants : [],
           has_multiple_sizes: hasMultiple,
           price_small: priceSmall,
           price_large: priceLarge,
@@ -1152,12 +1237,32 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           payload.discount_price = null;
         }
 
-        // Determine multiple sizes state
+        const hasExplicitVariants = updates.has_variants !== undefined || updates.variant_options !== undefined;
+        let resolvedHasVariants: boolean | undefined = undefined;
+        let resolvedVariants: ProductVariantOption[] | undefined = undefined;
+
+        if (hasExplicitVariants) {
+          resolvedVariants = normalizeVariantOptions(updates.variant_options);
+          resolvedHasVariants = Boolean(updates.has_variants && resolvedVariants.length > 0);
+          payload.has_variants = resolvedHasVariants;
+          payload.variant_options = resolvedHasVariants ? resolvedVariants : [];
+          // Clear legacy multiple_sizes when unified variants is explicitly saved
+          payload.has_multiple_sizes = false;
+          payload.price_small = null;
+          payload.price_large = null;
+          payload.size_label_small = null;
+          payload.size_label_large = null;
+          payload.size_type = null;
+        }
+
+        // Determine multiple sizes state ONLY when unified variants not overriding
         const hasMultiple =
-          updates.has_multiple_sizes !== undefined
-            ? Boolean(updates.has_multiple_sizes)
-            : updates.has_sizes !== undefined
-            ? Boolean(updates.has_sizes)
+          !hasExplicitVariants
+            ? updates.has_multiple_sizes !== undefined
+              ? Boolean(updates.has_multiple_sizes)
+              : updates.has_sizes !== undefined
+              ? Boolean(updates.has_sizes)
+              : undefined
             : undefined;
 
         if (hasMultiple !== undefined) {
@@ -1220,8 +1325,10 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
                 ...p,
                 ...(normalizedUpdated || {}),
                 ...updates,
-                has_multiple_sizes: hasMultiple !== undefined ? hasMultiple : p.has_multiple_sizes,
-                has_sizes: hasMultiple !== undefined ? hasMultiple : p.has_sizes,
+                has_variants: resolvedHasVariants !== undefined ? resolvedHasVariants : (normalizedUpdated?.has_variants ?? p.has_variants),
+                variant_options: resolvedVariants !== undefined ? (resolvedHasVariants ? resolvedVariants : []) : (normalizedUpdated?.variant_options ?? p.variant_options),
+                has_multiple_sizes: hasExplicitVariants ? false : (hasMultiple !== undefined ? hasMultiple : p.has_multiple_sizes),
+                has_sizes: hasExplicitVariants ? false : (hasMultiple !== undefined ? hasMultiple : p.has_sizes),
                 updated_at: now,
               };
             }
@@ -1380,7 +1487,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     product: Product,
     quantity = 1,
     selectedAddons: SelectedAddon[] = [],
-    selectedSize?: 'small' | 'large'
+    selectedSizeOrVariant?: 'small' | 'large' | ProductVariantOption
   ): boolean => {
     const currentProduct = products.find((p) => p.id === product.id) || product;
     if (currentProduct.stock <= 0) {
@@ -1388,41 +1495,50 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       return false;
     }
 
-    // Determine if sizes are enabled on this product
-    const hasSizes = isProductSizeEnabled(currentProduct) || isProductSizeEnabled(product);
-    let effectiveSize: 'small' | 'large' | undefined = undefined;
+    const variants = getProductVariants(currentProduct);
+    let chosenVariant: ProductVariantOption | undefined;
+    let effectiveSize: 'small' | 'large' | undefined;
 
-    if (hasSizes) {
-      if (selectedSize) {
-        effectiveSize = selectedSize;
+    if (variants.length > 0) {
+      if (selectedSizeOrVariant && typeof selectedSizeOrVariant === 'object') {
+        chosenVariant =
+          variants.find((v) => v.id === selectedSizeOrVariant.id) || selectedSizeOrVariant;
+      } else if (typeof selectedSizeOrVariant === 'string') {
+        chosenVariant =
+          selectedSizeOrVariant === 'large'
+            ? variants[variants.length - 1]
+            : variants[0];
       } else {
-        // Check if an existing size addon was included
-        const sizeAddon = selectedAddons.find(
-          (a) => a.category === 'size' || a.id.startsWith('size_')
-        );
-        if (sizeAddon) {
-          effectiveSize = sizeAddon.id.includes('large') ? 'large' : 'small';
-        } else {
-          effectiveSize = 'small'; // Safe default
-        }
+        chosenVariant = variants[0];
       }
+    } else if (isProductSizeEnabled(currentProduct)) {
+      effectiveSize =
+        typeof selectedSizeOrVariant === 'string' ? selectedSizeOrVariant : 'small';
     }
 
-    let basePrice: number;
-    if (hasSizes && effectiveSize) {
-      basePrice = effectiveSize === 'large'
-        ? (Number(currentProduct.price_large) || currentProduct.price)
-        : (Number(currentProduct.price_small) || currentProduct.price);
-    } else {
-      basePrice = currentProduct.discount_price ?? currentProduct.price;
-    }
+    const basePrice = chosenVariant
+      ? resolveVariantPrice(currentProduct, chosenVariant)
+      : effectiveSize === 'large'
+      ? (Number(currentProduct.price_large) || currentProduct.price)
+      : effectiveSize === 'small'
+      ? (Number(currentProduct.price_small) || currentProduct.price)
+      : (currentProduct.discount_price ?? currentProduct.price);
 
-    const addonTotal = selectedAddons.reduce((sum, a) => sum + (Number(a.price) || 0), 0);
+    const nonSizeAddons = selectedAddons.filter((a) => a.category !== 'size');
+    const addonTotal = nonSizeAddons.reduce((sum, a) => sum + (Number(a.price) || 0), 0);
     const unitPrice = basePrice + addonTotal;
 
-    const addonKey = selectedAddons.map((a) => a.id).sort().join('_');
-    const sizeKey = effectiveSize ? `_sz-${effectiveSize}` : '';
-    const cartItemId = `${product.id}${sizeKey}_${addonKey}`;
+    const variantLabel = chosenVariant
+      ? getVariantLabel(chosenVariant, language)
+      : undefined;
+
+    const addonKey = nonSizeAddons.map((a) => a.id).sort().join('_');
+    const variantKey = chosenVariant
+      ? `_var-${chosenVariant.id}`
+      : effectiveSize
+      ? `_sz-${effectiveSize}`
+      : '';
+    const cartItemId = `${product.id}${variantKey}_${addonKey}`;
 
     const existing = cart.find((item) => (item.cart_item_id || item.product_id) === cartItemId);
     const currentQty = existing ? existing.quantity : 0;
@@ -1461,7 +1577,9 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         quantity,
         unit_price: unitPrice,
         addon_total: addonTotal,
-        selected_addons: selectedAddons,
+        selected_addons: nonSizeAddons,
+        variant_id: chosenVariant?.id,
+        variant_label: variantLabel,
         selected_size: effectiveSize,
         total_price: quantity * unitPrice,
         image: product.image,
@@ -1682,6 +1800,8 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             unit_price: item.unit_price,
             total_price: item.total_price,
             image: item.image || null,
+            variant_id: item.variant_id || null,
+            variant_label: item.variant_label || null,
             selected_addons: item.selected_addons || [],
             addon_total: Number(item.addon_total) || 0,
           }));
@@ -1868,13 +1988,34 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     localStorage.setItem(STORAGE_KEYS.EXPENSES, JSON.stringify(expenses));
   }, [expenses]);
 
-  const dailyExpenses = expenses.filter(
-    (exp) => new Date(exp.created_at) >= new Date(lastShiftReset)
-  );
+  const dailyExpenses = expenses.filter((exp) => {
+    if (exp.is_archived) return false;
+    const expDate = new Date(exp.created_at);
+    const now = new Date();
+    return (
+      expDate.getFullYear() === now.getFullYear() &&
+      expDate.getMonth() === now.getMonth() &&
+      expDate.getDate() === now.getDate()
+    );
+  });
 
   const addExpense = (newExp: Omit<Expense, 'id' | 'created_at'>) => {
+    const parsedAmount = Number(newExp.amount);
+    if (!Number.isFinite(parsedAmount) || parsedAmount <= 0 || parsedAmount > 100000) {
+      showToast(
+        language === 'ar'
+          ? 'يرجى إدخال قيمة مصروف صحيحة أكبر من 0'
+          : 'Please enter a valid expense amount greater than 0',
+        'error'
+      );
+      return;
+    }
+
     const expense: Expense = {
       ...newExp,
+      amount: parsedAmount,
+      staff_name: newExp.staff_name?.trim() || undefined,
+      is_archived: false,
       id: `exp-${Date.now()}`,
       created_at: new Date().toISOString(),
     };
@@ -1891,6 +2032,8 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           amount: expense.amount,
           notes: expense.notes || null,
           cashier_name: expense.cashier_name,
+          staff_name: expense.staff_name || null,
+          is_archived: false,
           created_at: expense.created_at,
         })
         .then(({ error }) => {
@@ -1974,6 +2117,9 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     });
     const todayOrderIds = todayOrders.map((o) => o.id);
 
+    // Today's unarchived expenses for this shift
+    const shiftExpenseIds = dailyExpenses.map((e) => e.id);
+
     // 2. Shift orders: currently non-cancelled orders of today (preferring active ones)
     const shiftOrders = todayOrders.filter((o) => o.status !== 'cancelled' && !o.is_archived);
     const effectiveShiftOrders = shiftOrders.length > 0 ? shiftOrders : todayOrders.filter((o) => o.status !== 'cancelled');
@@ -1986,7 +2132,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       .filter((o) => o.payment_method === 'instapay_wallet')
       .reduce((sum, o) => sum + o.total, 0);
 
-    const expensesTotal = dailyExpenses.reduce((sum, e) => sum + e.amount, 0);
+    const expensesTotal = dailyExpenses.reduce((sum, e) => sum + (Number(e.amount) || 0), 0);
 
     // Expected cash in drawer = Cash Orders - Cash Expenses (Digital payments do NOT enter physical drawer!)
     const systemExpectedCash = Math.max(0, cashSales - expensesTotal);
@@ -2014,7 +2160,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     setShiftReports((prev) => [report, ...prev]);
     invalidateCache('shift_reports');
 
-    // Save shift report to Supabase (without requiring any dummy shift report or shift_id on orders)
+    // Save shift report to Supabase
     if (supabase) {
       try {
         const isUuid = currentUser?.id && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(currentUser.id);
@@ -2044,7 +2190,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       }
     }
 
-    // 3. UPDATE those orders in Supabase: SET is_archived = true (do NOT delete them from Supabase - they must remain in database)
+    // 3. Soft-archive today's orders in Supabase (SET is_archived = true)
     if (supabase) {
       try {
         const { error: updateByDateErr } = await supabase
@@ -2060,11 +2206,30 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           }
         }
       } catch (err) {
-        console.error('[StoreContext] Exception updating is_archived on Supabase:', err);
+        console.error('[StoreContext] Exception updating is_archived on Supabase orders:', err);
+      }
+
+      // 3b. Soft-archive today's shift expenses in Supabase (SET is_archived = true)
+      try {
+        const { error: expArchiveErr } = await supabase
+          .from('expenses')
+          .update({ is_archived: true })
+          .gte('created_at', startOfTodayIso)
+          .lte('created_at', endOfTodayIso)
+          .or('is_archived.eq.false,is_archived.is.null');
+
+        if (expArchiveErr && shiftExpenseIds.length > 0) {
+          await supabase
+            .from('expenses')
+            .update({ is_archived: true })
+            .in('id', shiftExpenseIds);
+        }
+      } catch (err) {
+        console.error('[StoreContext] Exception updating is_archived on Supabase expenses:', err);
       }
     }
 
-    // 4. Update local orders state: set is_archived = true for all orders of today's date
+    // 4. Update local orders & expenses state: set is_archived = true for today's shift records
     setOrders((prev) =>
       prev.map((o) => {
         const d = new Date(o.created_at);
@@ -2076,6 +2241,17 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     );
     invalidateCache('orders');
 
+    setExpenses((prev) =>
+      prev.map((exp) => {
+        const d = new Date(exp.created_at);
+        if ((d >= startOfToday && d <= endOfToday) || shiftExpenseIds.includes(exp.id)) {
+          return { ...exp, is_archived: true };
+        }
+        return exp;
+      })
+    );
+    invalidateCache('expenses');
+
     // 5. Update last shift reset timestamp
     const nowIso = new Date().toISOString();
     setLastShiftReset(nowIso);
@@ -2083,32 +2259,38 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
     showToast(
       language === 'ar'
-        ? `تم إنهاء الوردية وأرشفة طلبات اليوم بنجاح. الفارق: ${discrepancy >= 0 ? `+${discrepancy}` : discrepancy} ج.م`
-        : `Shift ended & today's orders archived. Discrepancy: ${discrepancy >= 0 ? `+${discrepancy}` : discrepancy} EGP`,
+        ? `تم إنهاء الوردية وأرشفة طلبات ومصروفات اليوم بنجاح. الفارق: ${discrepancy >= 0 ? `+${discrepancy}` : discrepancy} ج.م`
+        : `Shift ended & today's orders/expenses archived. Discrepancy: ${discrepancy >= 0 ? `+${discrepancy}` : discrepancy} EGP`,
       discrepancy === 0 ? 'success' : discrepancy > 0 ? 'info' : 'warning'
     );
 
     return report;
   };
 
-  // 8. Owner: Export & Reset Monthly Data (Multi-Sheet .xlsx & Permanent Database Deletion)
+  // 8. Owner: Export & Reset Monthly Data (Multi-Sheet .xlsx; Orders reset & Expenses archived)
   const exportAndResetMonthlyData = async (): Promise<{
     bestSeller: Product | null;
     totalOrders: number;
     totalSales: number;
+    totalExpensesCount: number;
+    totalExpensesAmount: number;
   }> => {
     const now = new Date();
-    // 1. Current calendar month bounds (local midnight 1st of month to end of month 23:59:59.999)
+    // 1. Current calendar month bounds for Orders (local midnight 1st of month to end of month 23:59:59.999)
     const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1, 0, 0, 0, 0);
     const endOfMonth = new Date(now.getFullYear(), now.getMonth() + 1, 0, 23, 59, 59, 999);
     const startOfMonthIso = startOfMonth.toISOString();
     const endOfMonthIso = endOfMonth.toISOString();
     const monthStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
 
-    // 2. Query ALL orders from Supabase for current calendar month (both archived and active)
+    // 2. Query current-month orders AND ALL non-archived expenses (across ALL dates) from Supabase
     let monthOrders: Order[] = [];
     let targetOrderIds: string[] = [];
     let monthItems: any[] = [];
+    let allUnarchivedExpenses: Expense[] = [];
+    let targetExpenseIds: string[] = [];
+    let fetchedRemoteOrdersOk = false;
+    let fetchedRemoteExpensesOk = false;
 
     if (supabase) {
       try {
@@ -2119,13 +2301,21 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           .lte('created_at', endOfMonthIso)
           .order('created_at', { ascending: false });
 
-        if (!ordErr && Array.isArray(dbOrders)) {
+        if (ordErr) {
+          throw new Error(`Failed loading orders for export: ${ordErr.message}`);
+        }
+
+        if (Array.isArray(dbOrders)) {
+          fetchedRemoteOrdersOk = true;
           targetOrderIds = dbOrders.map((o) => o.id);
           if (targetOrderIds.length > 0) {
-            const { data: dbItems } = await supabase
+            const { data: dbItems, error: itemsErr } = await supabase
               .from('order_items')
               .select('*')
               .in('order_id', targetOrderIds);
+            if (itemsErr) {
+              throw new Error(`Failed loading order items for export: ${itemsErr.message}`);
+            }
             monthItems = dbItems || [];
           }
 
@@ -2140,6 +2330,8 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
                 unit_price: Number(item.unit_price),
                 total_price: Number(item.total_price),
                 image: item.image,
+                variant_id: item.variant_id || undefined,
+                variant_label: item.variant_label || undefined,
               }));
 
             return {
@@ -2148,6 +2340,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
               order_type: ord.order_type,
               customer_name: ord.customer_name,
               customer_phone: ord.customer_phone,
+              staff_name: ord.staff_name || undefined,
               table_number: ord.table_number || undefined,
               delivery_address: ord.delivery_address || undefined,
               pickup_time: ord.pickup_time || undefined,
@@ -2167,13 +2360,37 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             };
           });
         }
-      } catch (err) {
-        console.warn('[StoreContext] Query error during monthly export:', err);
+
+        // Fetch ALL non-archived expenses across ALL dates (including older accumulated rows)
+        const { data: dbExpenses, error: expErr } = await supabase
+          .from('expenses')
+          .select('*')
+          .or('is_archived.eq.false,is_archived.is.null')
+          .order('created_at', { ascending: false });
+
+        if (expErr) {
+          throw new Error(`Failed loading expenses for export: ${expErr.message}`);
+        }
+
+        if (Array.isArray(dbExpenses)) {
+          fetchedRemoteExpensesOk = true;
+          allUnarchivedExpenses = dbExpenses.map(normalizeExpenseRow);
+          targetExpenseIds = allUnarchivedExpenses.map((e) => e.id);
+        }
+      } catch (fetchErr: any) {
+        console.error('[StoreContext] Export query failed before building Excel:', fetchErr);
+        showToast(
+          language === 'ar'
+            ? `تعذر جلب البيانات للتصدير، لم يتم مسح أو أرشفة أي بيانات: ${fetchErr?.message || fetchErr}`
+            : `Failed to fetch export data; nothing was reset: ${fetchErr?.message || fetchErr}`,
+          'error'
+        );
+        throw fetchErr;
       }
     }
 
-    // Fallback if offline or empty
-    if (monthOrders.length === 0) {
+    // Offline / local fallback when Supabase client is not active
+    if (!fetchedRemoteOrdersOk) {
       monthOrders = orders.filter((o) => {
         const d = new Date(o.created_at);
         return d >= startOfMonth && d <= endOfMonth;
@@ -2194,6 +2411,11 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         order_number: orderMap.get(item.order_id)?.number || item.order_id,
         order_date: orderMap.get(item.order_id)?.date || '',
       }));
+    }
+
+    if (!fetchedRemoteExpensesOk) {
+      allUnarchivedExpenses = expenses.filter((e) => !e.is_archived);
+      targetExpenseIds = allUnarchivedExpenses.map((e) => e.id);
     }
 
     // 3. Compute best seller & financial metrics
@@ -2222,133 +2444,169 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     });
 
     const totalSales = monthOrders.reduce((sum, o) => sum + (o.status !== 'cancelled' ? o.total : 0), 0);
+    const totalExpensesAmount = allUnarchivedExpenses.reduce((sum, e) => sum + (Number(e.amount) || 0), 0);
 
     const monthShifts = shiftReports.filter((sr) => {
       const d = new Date(sr.created_at || sr.end_time);
       return d >= startOfMonth && d <= endOfMonth;
     });
 
-    // 4. Generate Multi-Sheet Excel (.xlsx) using SheetJS (xlsx)
-    const wb = XLSX.utils.book_new();
+    // 4. Build Multi-Sheet Excel (.xlsx) and trigger download FIRST before resetting anything
+    try {
+      const wb = XLSX.utils.book_new();
 
-    // Sheet 1: Orders
-    const ordersSheetData = monthOrders.map((o) => ({
-      'Order #': o.order_number,
-      'Date & Time': new Date(o.created_at).toLocaleString(),
-      'Staff / Cashier': o.staff_name || 'N/A',
-      'Type': o.order_type,
-      'Customer Name': o.customer_name,
-      'Customer Phone': o.customer_phone,
-      'Table / Address': o.table_number ? `Table #${o.table_number}` : (o.delivery_address || 'Pickup'),
-      'Payment Method': o.payment_method === 'cod' ? 'Cash on Delivery' : 'InstaPay / Wallet',
-      'Sender Phone': o.transfer_from_phone || '',
-      'Transferred Amount': o.amount_transferred || '',
-      'Subtotal (EGP)': o.subtotal,
-      'Delivery Fee (EGP)': o.delivery_fee,
-      'Discount (EGP)': o.discount_total,
-      'Total (EGP)': o.total,
-      'Status': o.status,
-      'Archived by Cashier': o.is_archived ? 'Yes' : 'No',
-      'Notes': o.notes || '',
-    }));
-    const ordersWs = XLSX.utils.json_to_sheet(
-      ordersSheetData.length > 0 ? ordersSheetData : [{ Message: 'No orders recorded for this month' }]
-    );
-    XLSX.utils.book_append_sheet(wb, ordersWs, 'Orders');
+      // Sheet 1: Orders
+      const ordersSheetData = monthOrders.map((o) => ({
+        'Order #': o.order_number,
+        'Date & Time': new Date(o.created_at).toLocaleString(),
+        'Staff / Cashier': o.staff_name || 'N/A',
+        'Type': o.order_type,
+        'Customer Name': o.customer_name,
+        'Customer Phone': o.customer_phone,
+        'Table / Address': o.table_number ? `Table #${o.table_number}` : (o.delivery_address || 'Pickup'),
+        'Payment Method': o.payment_method === 'cod' ? 'Cash on Delivery' : 'InstaPay / Wallet',
+        'Sender Phone': o.transfer_from_phone || '',
+        'Transferred Amount': o.amount_transferred || '',
+        'Subtotal (EGP)': o.subtotal,
+        'Delivery Fee (EGP)': o.delivery_fee,
+        'Discount (EGP)': o.discount_total,
+        'Total (EGP)': o.total,
+        'Status': o.status,
+        'Archived by Cashier': o.is_archived ? 'Yes' : 'No',
+        'Notes': o.notes || '',
+      }));
+      const ordersWs = XLSX.utils.json_to_sheet(
+        ordersSheetData.length > 0 ? ordersSheetData : [{ Message: 'No orders recorded for this month' }]
+      );
+      XLSX.utils.book_append_sheet(wb, ordersWs, 'Orders');
 
-    // Sheet 2: Order Items
-    const itemsSheetData = monthItems.map((item) => {
-      let addonsStr = 'None';
-      if (Array.isArray(item.selected_addons) && item.selected_addons.length > 0) {
-        addonsStr = item.selected_addons.map((a: any) => `${a.name_en || a.name || ''} (+${a.price} EGP)`).join(', ');
-      } else if (typeof item.selected_addons === 'string') {
-        try {
-          const parsed = JSON.parse(item.selected_addons);
-          if (Array.isArray(parsed) && parsed.length > 0) {
-            addonsStr = parsed.map((a: any) => `${a.name_en || a.name || ''} (+${a.price} EGP)`).join(', ');
-          }
-        } catch {}
+      // Sheet 2: Order Items
+      const itemsSheetData = monthItems.map((item) => {
+        let addonsStr = 'None';
+        if (Array.isArray(item.selected_addons) && item.selected_addons.length > 0) {
+          addonsStr = item.selected_addons.map((a: any) => `${a.name_en || a.name || ''} (+${a.price} EGP)`).join(', ');
+        } else if (typeof item.selected_addons === 'string') {
+          try {
+            const parsed = JSON.parse(item.selected_addons);
+            if (Array.isArray(parsed) && parsed.length > 0) {
+              addonsStr = parsed.map((a: any) => `${a.name_en || a.name || ''} (+${a.price} EGP)`).join(', ');
+            }
+          } catch {}
+        }
+
+        const ord = monthOrders.find((o) => o.id === item.order_id);
+
+        return {
+          'Order #': item.order_number || ord?.order_number || '',
+          'Order Date': item.order_date ? new Date(item.order_date).toLocaleString() : (ord ? new Date(ord.created_at).toLocaleString() : ''),
+          'Product Name (EN)': item.product_name_en,
+          'Product Name (AR)': item.product_name_ar,
+          'Variant / Size': item.variant_label || '',
+          'Quantity': item.quantity,
+          'Base Unit Price (EGP)': (Number(item.unit_price) - (Number(item.addon_total) || 0)),
+          'Add-ons Selected': addonsStr,
+          'Add-ons Extra Cost (EGP)': Number(item.addon_total) || 0,
+          'Final Unit Price (EGP)': Number(item.unit_price),
+          'Total Price (EGP)': Number(item.total_price),
+        };
+      });
+      const itemsWs = XLSX.utils.json_to_sheet(
+        itemsSheetData.length > 0 ? itemsSheetData : [{ Message: 'No items recorded for this month' }]
+      );
+      XLSX.utils.book_append_sheet(wb, itemsWs, 'Order Items');
+
+      // Sheet 3: Shifts Audit
+      const shiftsSheetData = monthShifts.map((sr) => ({
+        'Shift #': sr.shift_number,
+        'Cashier Name': sr.cashier_name,
+        'Start Time': new Date(sr.start_time).toLocaleString(),
+        'End Time': new Date(sr.end_time).toLocaleString(),
+        'Orders Count': sr.total_orders_count,
+        'Total Sales (EGP)': sr.total_sales,
+        'Cash Sales (EGP)': sr.cash_sales,
+        'Digital Sales (EGP)': sr.digital_sales,
+        'Expenses Total (EGP)': sr.expenses_total,
+        'System Expected Cash (EGP)': sr.system_expected_cash,
+        'Cashier Reported Cash (EGP)': sr.cashier_reported_cash,
+        'Discrepancy (EGP)': sr.discrepancy,
+        'Notes': sr.notes || '',
+      }));
+      const shiftsWs = XLSX.utils.json_to_sheet(
+        shiftsSheetData.length > 0 ? shiftsSheetData : [{ Message: 'No shifts recorded for this month' }]
+      );
+      XLSX.utils.book_append_sheet(wb, shiftsWs, 'Shifts Audit');
+
+      // Sheet 4: Expenses (المصروفات) — ALL non-archived expenses across all dates
+      const expensesSheetData = allUnarchivedExpenses.map((exp) => {
+        const d = new Date(exp.created_at);
+        return {
+          'التاريخ': d.toLocaleDateString('ar-EG'),
+          'الوقت': d.toLocaleTimeString('ar-EG', { hour: '2-digit', minute: '2-digit' }),
+          'البيان / الوصف': exp.title,
+          'المبلغ (ج.م)': Number(exp.amount) || 0,
+          'التصنيف': exp.category,
+          'الكاشير / الموظف': exp.staff_name || exp.cashier_name || 'غير منسوب',
+          'ملاحظات': exp.notes || '',
+          'مؤرشف': exp.is_archived ? 'نعم' : 'لا',
+        };
+      });
+      const expensesWs = XLSX.utils.json_to_sheet(
+        expensesSheetData.length > 0 ? expensesSheetData : [{ 'ملاحظة': 'لا توجد مصروفات غير مؤرشفة' }]
+      );
+      XLSX.utils.book_append_sheet(wb, expensesWs, 'المصروفات');
+
+      // 5. Generate & trigger download of .xlsx file
+      const wbout = XLSX.write(wb, { bookType: 'xlsx', type: 'array' });
+      if (!wbout || (wbout as ArrayBuffer).byteLength === 0) {
+        throw new Error('Generated Excel buffer is empty');
       }
+      const blob = new Blob([wbout], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+      const fileName = `Chocolate_House_Monthly_Export_${monthStr}.xlsx`;
 
-      const ord = monthOrders.find((o) => o.id === item.order_id);
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = fileName;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      setTimeout(() => URL.revokeObjectURL(url), 1500);
+    } catch (exportErr: any) {
+      console.error('[StoreContext] Excel export failed before reset:', exportErr);
+      showToast(
+        language === 'ar'
+          ? `فشل تصدير ملف الإكسيل، لم يتم مسح أو أرشفة أي بيانات: ${exportErr?.message || exportErr}`
+          : `Excel export failed; no data was reset or archived: ${exportErr?.message || exportErr}`,
+        'error'
+      );
+      throw exportErr;
+    }
 
-      return {
-        'Order #': item.order_number || ord?.order_number || '',
-        'Order Date': item.order_date ? new Date(item.order_date).toLocaleString() : (ord ? new Date(ord.created_at).toLocaleString() : ''),
-        'Product Name (EN)': item.product_name_en,
-        'Product Name (AR)': item.product_name_ar,
-        'Quantity': item.quantity,
-        'Base Unit Price (EGP)': (Number(item.unit_price) - (Number(item.addon_total) || 0)),
-        'Add-ons Selected': addonsStr,
-        'Add-ons Extra Cost (EGP)': Number(item.addon_total) || 0,
-        'Final Unit Price (EGP)': Number(item.unit_price),
-        'Total Price (EGP)': Number(item.total_price),
-      };
-    });
-    const itemsWs = XLSX.utils.json_to_sheet(
-      itemsSheetData.length > 0 ? itemsSheetData : [{ Message: 'No items recorded for this month' }]
-    );
-    XLSX.utils.book_append_sheet(wb, itemsWs, 'Order Items');
-
-    // Sheet 3: Shifts Audit
-    const shiftsSheetData = monthShifts.map((sr) => ({
-      'Shift #': sr.shift_number,
-      'Cashier Name': sr.cashier_name,
-      'Start Time': new Date(sr.start_time).toLocaleString(),
-      'End Time': new Date(sr.end_time).toLocaleString(),
-      'Orders Count': sr.total_orders_count,
-      'Total Sales (EGP)': sr.total_sales,
-      'Cash Sales (EGP)': sr.cash_sales,
-      'Digital Sales (EGP)': sr.digital_sales,
-      'Expenses Total (EGP)': sr.expenses_total,
-      'System Expected Cash (EGP)': sr.system_expected_cash,
-      'Cashier Reported Cash (EGP)': sr.cashier_reported_cash,
-      'Discrepancy (EGP)': sr.discrepancy,
-      'Notes': sr.notes || '',
-    }));
-    const shiftsWs = XLSX.utils.json_to_sheet(
-      shiftsSheetData.length > 0 ? shiftsSheetData : [{ Message: 'No shifts recorded for this month' }]
-    );
-    XLSX.utils.book_append_sheet(wb, shiftsWs, 'Shifts Audit');
-
-    // 5. Trigger download of .xlsx file
-    const wbout = XLSX.write(wb, { bookType: 'xlsx', type: 'array' });
-    const blob = new Blob([wbout], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
-    const fileName = `Chocolate_House_Monthly_Export_${monthStr}.xlsx`;
-
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = fileName;
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    setTimeout(() => URL.revokeObjectURL(url), 1500);
-
-    // 6. ONLY AFTER download is triggered: PERMANENTLY DELETE current month orders from Supabase
+    // 6. ONLY AFTER Excel build & download succeeded:
+    //    - Reset current-month orders as currently designed
+    //    - Archive ALL non-archived expenses (SET is_archived = true; keep rows in DB)
     if (supabase) {
       try {
-        console.info(`[StoreContext] 🗑️ Permanently deleting orders for ${monthStr} from Supabase...`);
+        console.info(`[StoreContext] Resetting orders for ${monthStr} and archiving all non-archived expenses...`);
 
-        // Delete order_items first if IDs exist
+        // Delete current-month order_items first if IDs exist
         if (targetOrderIds.length > 0) {
           const { error: itemsDelErr } = await supabase
             .from('order_items')
             .delete()
             .in('order_id', targetOrderIds);
           if (itemsDelErr) {
-            console.warn('[StoreContext] order_items delete notice:', itemsDelErr);
+            throw itemsDelErr;
           }
         }
 
-        // Delete orders by IDs or date range
+        // Delete current-month orders by IDs or date range
         if (targetOrderIds.length > 0) {
           const { error: ordersDelErr } = await supabase
             .from('orders')
             .delete()
             .in('id', targetOrderIds);
           if (ordersDelErr) {
-            console.error('[StoreContext] Supabase delete orders error:', ordersDelErr);
             throw ordersDelErr;
           }
         } else {
@@ -2358,22 +2616,43 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             .gte('created_at', startOfMonthIso)
             .lte('created_at', endOfMonthIso);
           if (ordersDelRangeErr) {
-            console.error('[StoreContext] Supabase delete orders by range error:', ordersDelRangeErr);
+            throw ordersDelRangeErr;
           }
         }
-        console.info('[StoreContext] ✅ Monthly orders permanently deleted from Supabase.');
+
+        // Archive ALL non-archived expenses (rows remain in Supabase with is_archived = true)
+        if (targetExpenseIds.length > 0) {
+          const { error: expensesArchErr } = await supabase
+            .from('expenses')
+            .update({ is_archived: true })
+            .in('id', targetExpenseIds);
+          if (expensesArchErr) {
+            throw expensesArchErr;
+          }
+        }
+
+        const { error: expensesSweepErr } = await supabase
+          .from('expenses')
+          .update({ is_archived: true })
+          .or('is_archived.eq.false,is_archived.is.null');
+        if (expensesSweepErr) {
+          throw expensesSweepErr;
+        }
+
+        console.info('[StoreContext] Monthly orders reset and all active expenses archived in Supabase.');
       } catch (err: any) {
-        console.error('[StoreContext] Failed deleting monthly orders from Supabase:', err);
+        console.error('[StoreContext] Failed resetting monthly orders or archiving expenses in Supabase:', err);
         showToast(
           language === 'ar'
-            ? `تنبيه: تم تنزيل الملف، ولكن تعذر حذف الطلبات من السحابة: ${err.message || err}`
-            : `Warning: Excel file downloaded, but could not delete orders from cloud: ${err.message || err}`,
-          'warning'
+            ? `تم تنزيل الإكسيل، ولكن تعذر إكمال التحديث في قاعدة البيانات: ${err.message || err}`
+            : `Excel downloaded, but database reset/archiving failed: ${err.message || err}`,
+          'error'
         );
+        throw err;
       }
     }
 
-    // 7. Update local state: remove all deleted orders of this month
+    // 7. Update local state: remove deleted month orders, mark all expenses as archived
     setOrders((prev) =>
       prev.filter((o) => {
         const d = new Date(o.created_at);
@@ -2382,10 +2661,13 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     );
     invalidateCache('orders');
 
+    setExpenses((prev) => prev.map((e) => ({ ...e, is_archived: true })));
+    invalidateCache('expenses');
+
     showToast(
       language === 'ar'
-        ? `تم تنزيل ملف الإكسيل وحذف ${monthOrders.length} طلب للشهر الحالي بنجاح من قاعدة البيانات`
-        : `Excel file downloaded and ${monthOrders.length} orders for current month permanently deleted from database`,
+        ? `تم تنزيل الإكسيل وحذف ${monthOrders.length} طلب وأرشفة ${allUnarchivedExpenses.length} مصروف بنجاح`
+        : `Excel downloaded: ${monthOrders.length} orders reset & ${allUnarchivedExpenses.length} expenses archived`,
       'success'
     );
 
@@ -2393,6 +2675,8 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       bestSeller,
       totalOrders: monthOrders.length,
       totalSales,
+      totalExpensesCount: allUnarchivedExpenses.length,
+      totalExpensesAmount,
     };
   };
 

@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { useStore } from '../context/StoreContext';
-import { Product } from '../types';
+import { Product, ProductVariantOption } from '../types';
 import { SizeKey } from '../utils/productSizes';
 import { ProductCard } from './ProductCard';
 import {
@@ -43,7 +43,7 @@ import {
 } from 'lucide-react';
 
 interface FolderMenuProps {
-  onCustomizeProduct: (product: Product, selectedSize?: SizeKey) => void;
+  onCustomizeProduct: (product: Product, selectedVariant?: ProductVariantOption | SizeKey) => void;
 }
 
 // Icon dictionary helper

@@ -1,9 +1,16 @@
 import React, { useState, useEffect } from 'react';
 import { useStore } from '../context/StoreContext';
 import { Logo } from './Logo';
-import { Product, CategoryType, OrderStatus, SizeLabelType } from '../types';
-import { isPancakesCategory } from '../utils/productSizes';
-import { EXACT_CATEGORIES } from './CategoryFilter';
+import { Product, CategoryType, OrderStatus, ProductVariantOption, VariantPriceMode } from '../types';
+import {
+  getProductVariants,
+  hasProductVariants,
+  resolveVariantPrice,
+  getVariantLabel,
+  buildVariantPreset,
+  isColdDrinkCategory,
+  isWaffleOrPancakeCategory,
+} from '../utils/productVariants';
 import { OWNER_CATEGORY_OPTIONS } from '../config/menuStructure';
 import { SUPABASE_SQL_SCHEMA } from '../lib/supabaseSchema';
 import { supabase } from '../lib/supabase';
@@ -46,6 +53,8 @@ import {
   Camera,
   X,
   Link2,
+  ChevronUp,
+  ChevronDown,
 } from 'lucide-react';
 
 export const OwnerDashboard: React.FC = () => {
@@ -109,10 +118,9 @@ export const OwnerDashboard: React.FC = () => {
   const [formStock, setFormStock] = useState('');
   const [formImage, setFormImage] = useState('');
   const [formIsBestSeller, setFormIsBestSeller] = useState(false);
-  const [formHasSizes, setFormHasSizes] = useState(false);
-  const [formPriceSmall, setFormPriceSmall] = useState('');
-  const [formPriceLarge, setFormPriceLarge] = useState('');
-  const [formSizeLabelType, setFormSizeLabelType] = useState<SizeLabelType>('standard');
+  const [formHasVariants, setFormHasVariants] = useState(false);
+  const [formVariants, setFormVariants] = useState<ProductVariantOption[]>([]);
+  const [variantFormError, setVariantFormError] = useState<string | null>(null);
 
   // Direct Product Image Upload State (Supabase Storage)
   const [isUploadingImage, setIsUploadingImage] = useState(false);
@@ -177,7 +185,7 @@ export const OwnerDashboard: React.FC = () => {
     );
   });
 
-  // Current Month orders specifically for export and reset calculations
+  // Current Month orders & expenses specifically for export and reset calculations
   const currentMonthOrders = orders.filter((o) => {
     const d = new Date(o.created_at);
     return d.getMonth() === now.getMonth() && d.getFullYear() === now.getFullYear();
@@ -186,6 +194,40 @@ export const OwnerDashboard: React.FC = () => {
     (sum, o) => sum + (o.status !== 'cancelled' ? o.total : 0),
     0
   );
+
+  // Active unarchived expenses (all dates) for Export & Reset preview
+  const activeUnarchivedExpenses = expenses.filter((e) => !e.is_archived);
+  const activeUnarchivedExpensesAmount = activeUnarchivedExpenses.reduce(
+    (sum, e) => sum + (Number(e.amount) || 0),
+    0
+  );
+
+  // Filter operational expenses by BOTH periodFilter AND selectedStaffFilter (always excluding archived expenses)
+  const filteredExpenses = expenses.filter((exp) => {
+    if (exp.is_archived) return false;
+    const expDate = new Date(exp.created_at);
+
+    const matchesPeriod =
+      periodFilter === 'daily'
+        ? expDate.getDate() === now.getDate() &&
+          expDate.getMonth() === now.getMonth() &&
+          expDate.getFullYear() === now.getFullYear()
+        : periodFilter === 'monthly'
+        ? expDate.getMonth() === now.getMonth() &&
+          expDate.getFullYear() === now.getFullYear()
+        : expDate.getFullYear() === now.getFullYear();
+
+    if (!matchesPeriod) return false;
+
+    if (selectedStaffFilter !== 'all') {
+      if (selectedStaffFilter === '__online__') {
+        return false; // Online orders do not generate cash drawer expenses
+      }
+      return exp.staff_name === selectedStaffFilter;
+    }
+
+    return true;
+  });
 
   // Financial Calculations
   const nonCancelledOrders = filteredOrders.filter((o) => o.status !== 'cancelled');
@@ -199,7 +241,7 @@ export const OwnerDashboard: React.FC = () => {
     .filter((o) => o.payment_method === 'cod')
     .reduce((sum, o) => sum + o.total, 0);
 
-  const totalExpensesAmount = expenses.reduce((sum, e) => sum + e.amount, 0);
+  const totalExpensesAmount = filteredExpenses.reduce((sum, e) => sum + (Number(e.amount) || 0), 0);
   const netProfit = Math.max(0, totalRevenue - totalExpensesAmount);
 
   // Best seller calculation
@@ -229,10 +271,9 @@ export const OwnerDashboard: React.FC = () => {
     setFormStock('20');
     setFormImage('');
     setFormIsBestSeller(false);
-    setFormHasSizes(false);
-    setFormPriceSmall('');
-    setFormPriceLarge('');
-    setFormSizeLabelType('standard');
+    setFormHasVariants(false);
+    setFormVariants([]);
+    setVariantFormError(null);
     setUploadError(null);
     setShowUrlInput(false);
     setIsUploadingImage(false);
@@ -251,15 +292,10 @@ export const OwnerDashboard: React.FC = () => {
     setFormStock(p.stock.toString());
     setFormImage(p.image);
     setFormIsBestSeller(Boolean(p.is_best_seller));
-    const hasMultiple = Boolean(p.has_multiple_sizes || p.has_sizes);
-    setFormHasSizes(hasMultiple);
-    setFormPriceSmall(p.price_small != null ? p.price_small.toString() : '');
-    setFormPriceLarge(p.price_large != null ? p.price_large.toString() : '');
-    const isPieces =
-      p.size_type === 'pieces' ||
-      p.size_label_type === 'pancake_pieces' ||
-      isPancakesCategory(p.category);
-    setFormSizeLabelType(isPieces ? 'pancake_pieces' : 'standard');
+    const existingVariants = getProductVariants(p);
+    setFormHasVariants(existingVariants.length > 0);
+    setFormVariants(existingVariants.map((v, idx) => ({ ...v, sort_order: idx })));
+    setVariantFormError(null);
     setUploadError(null);
     setShowUrlInput(false);
     setIsUploadingImage(false);
@@ -361,18 +397,88 @@ export const OwnerDashboard: React.FC = () => {
 
   const handleSaveProduct = async (e: React.FormEvent) => {
     e.preventDefault();
+    setVariantFormError(null);
+
     const price = parseFloat(formPrice);
     const stock = parseInt(formStock, 10);
     const discountPrice = formDiscountPrice ? parseFloat(formDiscountPrice) : undefined;
 
-    if (!formNameEn.trim() || !formNameAr.trim() || isNaN(price) || isNaN(stock)) return;
+    if (
+      !formNameEn.trim() ||
+      !formNameAr.trim() ||
+      !Number.isFinite(price) ||
+      price < 0 ||
+      price > 100000 ||
+      !Number.isFinite(stock) ||
+      stock < 0 ||
+      stock > 100000
+    ) {
+      showToast(
+        language === 'ar'
+          ? 'يرجى التحقق من صحة الاسم والسعر والمخزون'
+          : 'Please enter valid name, price, and stock values',
+        'warning'
+      );
+      return;
+    }
 
-    const priceSmall = formHasSizes ? (parseFloat(formPriceSmall) || price) : undefined;
-    const priceLarge = formHasSizes ? (parseFloat(formPriceLarge) || price) : undefined;
-    const isPieces = formSizeLabelType === 'pancake_pieces' || isPancakesCategory(formCategory);
-    const sizeType = formHasSizes ? (isPieces ? 'pieces' : 'standard') : undefined;
-    const sizeLabelSmall = formHasSizes ? (isPieces ? '12 Pieces' : 'Small') : undefined;
-    const sizeLabelLarge = formHasSizes ? (isPieces ? '26 Pieces' : 'Large') : undefined;
+    if (
+      discountPrice !== undefined &&
+      (!Number.isFinite(discountPrice) || discountPrice < 0 || discountPrice >= price)
+    ) {
+      showToast(
+        language === 'ar'
+          ? 'سعر الخصم يجب أن يكون أقل من السعر الأصلي وغير سالب'
+          : 'Discount price must be non-negative and less than regular price',
+        'warning'
+      );
+      return;
+    }
+
+    let cleanedVariants: ProductVariantOption[] = [];
+    if (formHasVariants) {
+      if (formVariants.length === 0) {
+        setVariantFormError(
+          language === 'ar'
+            ? 'أضف خياراً واحداً على الأقل أو عطّل نظام الخيارات'
+            : 'Add at least one variant option or disable variants'
+        );
+        return;
+      }
+
+      for (let i = 0; i < formVariants.length; i++) {
+        const v = formVariants[i];
+        const labelAr = (v.label_ar || '').trim();
+        const labelEn = (v.label_en || '').trim();
+        if (!labelAr && !labelEn) {
+          setVariantFormError(
+            language === 'ar'
+              ? `يرجى إدخال اسم الخيار رقم ${i + 1}`
+              : `Please enter a label for option #${i + 1}`
+          );
+          return;
+        }
+        const mode: VariantPriceMode = v.price_mode === 'absolute' ? 'absolute' : 'delta';
+        const val = mode === 'absolute' ? Number(v.price) : Number(v.price_delta ?? 0);
+        if (!Number.isFinite(val) || val < 0 || val > 100000) {
+          setVariantFormError(
+            language === 'ar'
+              ? `قيمة السعر للخيار رقم ${i + 1} غير صالحة (0 - 100000)`
+              : `Invalid price value for option #${i + 1} (must be 0 - 100000)`
+          );
+          return;
+        }
+        cleanedVariants.push({
+          id: (v.id || `var-${i + 1}`).trim(),
+          label_ar: labelAr || labelEn,
+          label_en: labelEn || labelAr,
+          price_mode: mode,
+          price_delta: mode === 'delta' ? val : undefined,
+          price: mode === 'absolute' ? val : undefined,
+          sort_order: i,
+        });
+      }
+    }
 
     setIsSavingProduct(true);
     let success = false;
@@ -386,16 +492,20 @@ export const OwnerDashboard: React.FC = () => {
         discount_price: discountPrice && discountPrice < price ? discountPrice : undefined,
         category: formCategory,
         stock,
-        image: formImage.trim() || 'https://images.unsplash.com/photo-1606313564200-e75d5e30476c?w=600&auto=format&fit=crop&q=80',
+        image:
+          formImage.trim() ||
+          'https://images.unsplash.com/photo-1606313564200-e75d5e30476c?w=600&auto=format&fit=crop&q=80',
         is_best_seller: formIsBestSeller,
-        has_multiple_sizes: formHasSizes,
-        has_sizes: formHasSizes,
-        price_small: priceSmall,
-        price_large: priceLarge,
-        size_label_small: sizeLabelSmall,
-        size_label_large: sizeLabelLarge,
-        size_type: sizeType,
-        size_label_type: isPieces ? 'pancake_pieces' : 'standard',
+        has_variants: formHasVariants,
+        variant_options: cleanedVariants,
+        // Clear legacy dual-size fields so unified variants stay single source of truth
+        has_multiple_sizes: false,
+        has_sizes: false,
+        price_small: undefined,
+        price_large: undefined,
+        size_label_small: undefined,
+        size_label_large: undefined,
+        size_type: undefined,
       };
 
       if (editingProduct) {
@@ -629,11 +739,11 @@ export const OwnerDashboard: React.FC = () => {
             </div>
           </div>
 
-          {/* Operational Expenses */}
+          {/* Operational Expenses (Synced with periodFilter & selectedStaffFilter) */}
           <div className="p-4 rounded-2xl bg-white border border-[#D4AF37]/30 shadow-xs flex items-center justify-between">
             <div>
               <p className="text-xs font-semibold text-gray-500 uppercase tracking-wider">
-                {t.totalExpenses}
+                {t.totalExpenses} ({periodFilter})
               </p>
               <div className="flex items-baseline gap-1 mt-1">
                 <span className="text-2xl font-black text-rose-700">
@@ -642,7 +752,8 @@ export const OwnerDashboard: React.FC = () => {
                 <span className="text-xs font-bold text-rose-600">{t.priceCurrency}</span>
               </div>
               <span className="text-[10px] text-gray-400">
-                {expenses.length} {language === 'ar' ? 'مصروف مسجل' : 'cashier expenses'}
+                {filteredExpenses.length} {language === 'ar' ? 'مصروف مسجل' : 'cashier expenses'}
+                {selectedStaffFilter !== 'all' && selectedStaffFilter !== '__online__' && ` • ${selectedStaffFilter}`}
               </span>
             </div>
             <div className="p-3 rounded-xl bg-rose-50 text-rose-700 border border-rose-200">
@@ -870,22 +981,34 @@ export const OwnerDashboard: React.FC = () => {
                             <div className="text-[10px] text-gray-500 font-mono">{order.customer_phone}</div>
                           </td>
                           <td className="p-3.5 text-[11px] max-w-[220px]">
-                            {order.items.map((i, idx) => (
-                              <div key={idx} className="mb-1">
-                                <div className="font-semibold text-gray-800">
-                                  {i.quantity}× {language === 'ar' ? i.product_name_ar : i.product_name_en}
-                                </div>
-                                {i.selected_addons && i.selected_addons.length > 0 && (
-                                  <div className="text-[10px] text-[#8C6212] font-medium pl-1 flex flex-wrap gap-1 mt-0.5">
-                                    {i.selected_addons.map((a) => (
-                                      <span key={a.id} className="bg-amber-50 px-1 py-0.2 rounded border border-amber-200">
-                                        +{language === 'ar' ? a.name_ar : a.name_en}
+                            {order.items.map((i, idx) => {
+                              const extraAddons = (i.selected_addons || []).filter(
+                                (a) => !(i.variant_label && a.category === 'size')
+                              );
+                              return (
+                                <div key={idx} className="mb-1">
+                                  <div className="font-semibold text-gray-800 flex flex-wrap items-center gap-1">
+                                    <span>
+                                      {i.quantity}× {language === 'ar' ? i.product_name_ar : i.product_name_en}
+                                    </span>
+                                    {i.variant_label && (
+                                      <span className="text-[10px] px-1.5 py-0.2 rounded bg-[#2B140E] text-[#F7E7A9] font-bold">
+                                        {i.variant_label}
                                       </span>
-                                    ))}
+                                    )}
                                   </div>
-                                )}
-                              </div>
-                            ))}
+                                  {extraAddons.length > 0 && (
+                                    <div className="text-[10px] text-[#8C6212] font-medium pl-1 flex flex-wrap gap-1 mt-0.5">
+                                      {extraAddons.map((a) => (
+                                        <span key={a.id} className="bg-amber-50 px-1 py-0.2 rounded border border-amber-200">
+                                          +{language === 'ar' ? a.name_ar : a.name_en}
+                                        </span>
+                                      ))}
+                                    </div>
+                                  )}
+                                </div>
+                              );
+                            })}
                           </td>
                           <td className="p-3.5 text-[11px]">
                             {order.payment_method === 'instapay_wallet' ? (
@@ -996,15 +1119,18 @@ export const OwnerDashboard: React.FC = () => {
                             {p.category}
                           </td>
                           <td className="p-3.5">
-                            {p.has_multiple_sizes || p.has_sizes ? (
-                              <div>
-                                <span className="font-bold text-[#2B140E] text-xs">
-                                  {p.price_small} / {p.price_large} EGP
+                            {hasProductVariants(p) ? (
+                              <div className="space-y-0.5">
+                                <span className="font-bold text-[#2B140E] text-xs font-mono">
+                                  {getProductVariants(p)
+                                    .map((v) => resolveVariantPrice(p, v))
+                                    .join(' / ')}{' '}
+                                  EGP
                                 </span>
                                 <span className="text-[10px] text-[#8C6212] font-semibold block">
-                                  {p.size_type === 'pieces' || p.size_label_type === 'pancake_pieces' || isPancakesCategory(p.category)
-                                    ? (p.size_label_small && p.size_label_large ? `${p.size_label_small} / ${p.size_label_large}` : '12pc / 26pc')
-                                    : (p.size_label_small && p.size_label_large ? `${p.size_label_small} / ${p.size_label_large}` : 'Small / Large')}
+                                  {getProductVariants(p)
+                                    .map((v) => getVariantLabel(v, language))
+                                    .join(' / ')}
                                 </span>
                               </div>
                             ) : hasDiscount ? (
@@ -1815,12 +1941,16 @@ export const OwnerDashboard: React.FC = () => {
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div>
                   <label className="text-xs font-bold text-[#2B140E] block mb-1">
-                    {formHasSizes ? 'Default Price (EGP) *' : 'Regular Price (EGP) *'}
+                    {formHasVariants
+                      ? (language === 'ar' ? 'السعر الأساسي (ج.م) *' : 'Base Price (EGP) *')
+                      : (language === 'ar' ? 'السعر العادي (ج.م) *' : 'Regular Price (EGP) *')}
                   </label>
                   <input
                     type="number"
                     required
-                    min="1"
+                    min="0"
+                    max="100000"
+                    step="any"
                     value={formPrice}
                     onChange={(e) => setFormPrice(e.target.value)}
                     placeholder="100"
@@ -1830,27 +1960,29 @@ export const OwnerDashboard: React.FC = () => {
 
                 <div>
                   <label className="text-xs font-bold text-[#2B140E] block mb-1">
-                    Discount Price (Optional)
+                    {language === 'ar' ? 'سعر الخصم (اختياري)' : 'Discount Price (Optional)'}
                   </label>
                   <input
                     type="number"
-                    min="1"
-                    disabled={formHasSizes}
+                    min="0"
+                    max="100000"
+                    step="any"
                     value={formDiscountPrice}
                     onChange={(e) => setFormDiscountPrice(e.target.value)}
                     placeholder="85"
-                    className="w-full px-3 py-2 rounded-xl border border-gray-200 text-xs font-mono font-bold focus:border-[#D4AF37] focus:outline-hidden disabled:bg-gray-100 disabled:cursor-not-allowed"
+                    className="w-full px-3 py-2 rounded-xl border border-gray-200 text-xs font-mono font-bold focus:border-[#D4AF37] focus:outline-hidden"
                   />
                 </div>
 
                 <div>
                   <label className="text-xs font-bold text-[#2B140E] block mb-1">
-                    Stock Quantity *
+                    {language === 'ar' ? 'الكمية بالمخزون *' : 'Stock Quantity *'}
                   </label>
                   <input
                     type="number"
                     required
                     min="0"
+                    max="100000"
                     value={formStock}
                     onChange={(e) => setFormStock(e.target.value)}
                     placeholder="25"
@@ -1859,36 +1991,36 @@ export const OwnerDashboard: React.FC = () => {
                 </div>
               </div>
 
-              {/* SIZES / PORTIONS SYSTEM TOGGLE */}
+              {/* UNIFIED PER-PRODUCT VARIANTS EDITOR */}
               <div className="p-3.5 rounded-2xl bg-amber-50/60 border border-[#D4AF37]/40 space-y-3">
-                <div className="flex items-center justify-between">
+                <div className="flex items-center justify-between gap-2">
                   <div>
                     <span className="text-xs font-bold text-[#2B140E] block">
-                      {language === 'ar' ? 'أحجام متعددة للمنتج' : 'Multiple Sizes / Portions'}
+                      {language === 'ar' ? 'خيارات / أحجام متعددة للمنتج (Variants)' : 'Product Variants / Options'}
                     </span>
                     <span className="text-[11px] text-gray-500">
                       {language === 'ar'
-                        ? (isPancakesCategory(formCategory) || formSizeLabelType === 'pancake_pieces'
-                            ? 'تفعيل خياري: 12 قطعة / 26 قطعة بأسعار منفصلة'
-                            : 'تفعيل خياري: صغير / كبير بأسعار منفصلة')
-                        : (isPancakesCategory(formCategory) || formSizeLabelType === 'pancake_pieces'
-                            ? 'Enable 12 Pieces / 26 Pieces options with separate prices'
-                            : 'Enable Small / Large size options with separate prices')}
+                        ? 'مثال: كوباية / كان (+25 ج.م) للمشروبات أو 12 / 24 قطعة للوافل'
+                        : 'e.g. Cup / Can (+25 EGP) for iced drinks or 12 / 24 pieces for waffles'}
                     </span>
                   </div>
 
-                  <label className="relative inline-flex items-center cursor-pointer">
+                  <label className="relative inline-flex items-center cursor-pointer shrink-0">
                     <input
                       type="checkbox"
-                      checked={formHasSizes}
+                      checked={formHasVariants}
                       onChange={(e) => {
                         const enabled = e.target.checked;
-                        setFormHasSizes(enabled);
-                        if (enabled && !formPriceSmall && formPrice) {
-                          setFormPriceSmall(formPrice);
-                        }
-                        if (enabled && isPancakesCategory(formCategory)) {
-                          setFormSizeLabelType('pancake_pieces');
+                        setFormHasVariants(enabled);
+                        setVariantFormError(null);
+                        if (enabled && formVariants.length === 0) {
+                          const base = parseFloat(formPrice) || 0;
+                          const presetKey = isColdDrinkCategory(formCategory)
+                            ? 'cup_can'
+                            : isWaffleOrPancakeCategory(formCategory)
+                            ? 'waffle_pieces'
+                            : 'small_large';
+                          setFormVariants(buildVariantPreset(presetKey, base));
                         }
                       }}
                       className="sr-only peer"
@@ -1897,75 +2029,236 @@ export const OwnerDashboard: React.FC = () => {
                   </label>
                 </div>
 
-                {formHasSizes && (
+                {formHasVariants && (
                   <div className="space-y-3 pt-2 border-t border-[#D4AF37]/20">
-                    {/* Option Label Type Selector */}
+                    {/* Quick Preset Templates */}
                     <div>
-                      <label className="text-[11px] font-bold text-[#2B140E] block mb-1">
-                        {language === 'ar' ? 'نوع التسمية للأحجام' : 'Size Option Labels'}
-                      </label>
-                      <div className="grid grid-cols-2 gap-2">
+                      <span className="text-[10px] font-bold text-[#8C6212] block mb-1.5 uppercase">
+                        {language === 'ar' ? 'قوالب سريعة:' : 'Quick Presets:'}
+                      </span>
+                      <div className="flex flex-wrap gap-1.5">
                         <button
                           type="button"
-                          onClick={() => setFormSizeLabelType('standard')}
-                          className={`py-1.5 px-2 rounded-xl text-xs font-bold border transition-colors cursor-pointer ${
-                            formSizeLabelType === 'standard'
-                              ? 'bg-[#2B140E] text-[#F7E7A9] border-[#D4AF37]'
-                              : 'bg-white text-gray-700 border-gray-200 hover:bg-gray-50'
-                          }`}
+                          onClick={() => {
+                            setFormVariants(buildVariantPreset('cup_can', parseFloat(formPrice) || 0));
+                            setVariantFormError(null);
+                          }}
+                          className="px-2.5 py-1 rounded-lg text-[11px] font-bold bg-white border border-[#D4AF37]/40 text-[#2B140E] hover:bg-[#2B140E] hover:text-[#F7E7A9] transition-colors cursor-pointer"
                         >
-                          {language === 'ar' ? 'صغير / كبير (Small / Large)' : 'Small / Large'}
+                          {language === 'ar' ? 'كوباية / كان (+25)' : 'Cup / Can (+25)'}
                         </button>
                         <button
                           type="button"
-                          onClick={() => setFormSizeLabelType('pancake_pieces')}
-                          className={`py-1.5 px-2 rounded-xl text-xs font-bold border transition-colors cursor-pointer ${
-                            formSizeLabelType === 'pancake_pieces'
-                              ? 'bg-[#2B140E] text-[#F7E7A9] border-[#D4AF37]'
-                              : 'bg-white text-gray-700 border-gray-200 hover:bg-gray-50'
-                          }`}
+                          onClick={() => {
+                            setFormVariants(buildVariantPreset('waffle_pieces', parseFloat(formPrice) || 0));
+                            setVariantFormError(null);
+                          }}
+                          className="px-2.5 py-1 rounded-lg text-[11px] font-bold bg-white border border-[#D4AF37]/40 text-[#2B140E] hover:bg-[#2B140E] hover:text-[#F7E7A9] transition-colors cursor-pointer"
                         >
-                          {language === 'ar' ? '12 قطعة / 26 قطعة (بانكيك)' : '12 Pieces / 26 Pieces'}
+                          {language === 'ar' ? '12 قطعة / 24 قطعة' : '12 pcs / 24 pcs'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setFormVariants(buildVariantPreset('small_large', parseFloat(formPrice) || 0));
+                            setVariantFormError(null);
+                          }}
+                          className="px-2.5 py-1 rounded-lg text-[11px] font-bold bg-white border border-[#D4AF37]/40 text-[#2B140E] hover:bg-[#2B140E] hover:text-[#F7E7A9] transition-colors cursor-pointer"
+                        >
+                          {language === 'ar' ? 'صغير / كبير' : 'Small / Large'}
                         </button>
                       </div>
                     </div>
 
-                    {/* Separate Prices for each size */}
-                    <div className="grid grid-cols-2 gap-3">
-                      <div>
-                        <label className="text-[11px] font-bold text-[#2B140E] block mb-1">
-                          {formSizeLabelType === 'pancake_pieces'
-                            ? (language === 'ar' ? 'سعر 12 قطعة (ج.م) *' : '12 Pieces Price (EGP) *')
-                            : (language === 'ar' ? 'سعر الحجم الصغير (ج.م) *' : 'Small Size Price (EGP) *')}
-                        </label>
-                        <input
-                          type="number"
-                          required={formHasSizes}
-                          min="1"
-                          value={formPriceSmall}
-                          onChange={(e) => setFormPriceSmall(e.target.value)}
-                          placeholder="e.g. 80"
-                          className="w-full px-3 py-2 rounded-xl border border-gray-200 text-xs font-mono font-bold focus:border-[#D4AF37] focus:outline-hidden bg-white"
-                        />
-                      </div>
+                    {/* Editable Variant Rows */}
+                    <div className="space-y-2">
+                      {formVariants.map((variant, idx) => {
+                        const baseNum = Math.max(0, parseFloat(formPrice) || 0);
+                        const discNum = parseFloat(formDiscountPrice);
+                        const effectiveBase =
+                          Number.isFinite(discNum) && discNum > 0 && discNum < baseNum ? discNum : baseNum;
+                        const previewPrice =
+                          variant.price_mode === 'absolute'
+                            ? Number(variant.price ?? 0)
+                            : effectiveBase + Number(variant.price_delta ?? 0);
 
-                      <div>
-                        <label className="text-[11px] font-bold text-[#2B140E] block mb-1">
-                          {formSizeLabelType === 'pancake_pieces'
-                            ? (language === 'ar' ? 'سعر 26 قطعة (ج.م) *' : '26 Pieces Price (EGP) *')
-                            : (language === 'ar' ? 'سعر الحجم الكبير (ج.م) *' : 'Large Size Price (EGP) *')}
-                        </label>
-                        <input
-                          type="number"
-                          required={formHasSizes}
-                          min="1"
-                          value={formPriceLarge}
-                          onChange={(e) => setFormPriceLarge(e.target.value)}
-                          placeholder="e.g. 140"
-                          className="w-full px-3 py-2 rounded-xl border border-gray-200 text-xs font-mono font-bold focus:border-[#D4AF37] focus:outline-hidden bg-white"
-                        />
-                      </div>
+                        return (
+                          <div
+                            key={`${variant.id}-${idx}`}
+                            className="p-2.5 rounded-xl bg-white border border-[#D4AF37]/30 space-y-2"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-[10px] font-black text-[#8C6212] uppercase">
+                                {language === 'ar' ? `خيار #${idx + 1}` : `Option #${idx + 1}`} •{' '}
+                                <span className="font-mono text-[#2B140E]">
+                                  = {Number.isFinite(previewPrice) ? previewPrice : 0} EGP
+                                </span>
+                              </span>
+
+                              <div className="flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  disabled={idx === 0}
+                                  onClick={() => {
+                                    if (idx === 0) return;
+                                    const next = [...formVariants];
+                                    [next[idx - 1], next[idx]] = [next[idx], next[idx - 1]];
+                                    setFormVariants(next.map((item, i) => ({ ...item, sort_order: i })));
+                                  }}
+                                  className="p-1 rounded hover:bg-gray-100 text-gray-500 disabled:opacity-30"
+                                  title="Move up"
+                                >
+                                  <ChevronUp className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={idx === formVariants.length - 1}
+                                  onClick={() => {
+                                    if (idx === formVariants.length - 1) return;
+                                    const next = [...formVariants];
+                                    [next[idx], next[idx + 1]] = [next[idx + 1], next[idx]];
+                                    setFormVariants(next.map((item, i) => ({ ...item, sort_order: i })));
+                                  }}
+                                  className="p-1 rounded hover:bg-gray-100 text-gray-500 disabled:opacity-30"
+                                  title="Move down"
+                                >
+                                  <ChevronDown className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setFormVariants(
+                                      formVariants
+                                        .filter((_, i) => i !== idx)
+                                        .map((item, i) => ({ ...item, sort_order: i }))
+                                    );
+                                  }}
+                                  className="p-1 rounded hover:bg-rose-50 text-rose-600"
+                                  title={language === 'ar' ? 'حذف الخيار' : 'Delete option'}
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            </div>
+
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                              <input
+                                type="text"
+                                dir="rtl"
+                                value={variant.label_ar}
+                                onChange={(e) => {
+                                  const next = [...formVariants];
+                                  next[idx] = { ...next[idx], label_ar: e.target.value };
+                                  setFormVariants(next);
+                                }}
+                                placeholder={language === 'ar' ? 'الاسم بالعربي (مثال: كان)' : 'Arabic label'}
+                                className="px-2.5 py-1.5 rounded-lg border border-gray-200 text-xs focus:border-[#D4AF37] focus:outline-hidden"
+                              />
+                              <input
+                                type="text"
+                                value={variant.label_en || ''}
+                                onChange={(e) => {
+                                  const next = [...formVariants];
+                                  next[idx] = { ...next[idx], label_en: e.target.value };
+                                  setFormVariants(next);
+                                }}
+                                placeholder={language === 'ar' ? 'الاسم بالإنجليزي (مثال: Can)' : 'English label'}
+                                className="px-2.5 py-1.5 rounded-lg border border-gray-200 text-xs focus:border-[#D4AF37] focus:outline-hidden"
+                              />
+                            </div>
+
+                            <div className="grid grid-cols-2 gap-2">
+                              <select
+                                value={variant.price_mode}
+                                onChange={(e) => {
+                                  const nextMode = e.target.value as VariantPriceMode;
+                                  const next = [...formVariants];
+                                  if (nextMode === 'absolute') {
+                                    const currentResolved =
+                                      next[idx].price != null
+                                        ? Number(next[idx].price)
+                                        : effectiveBase + Number(next[idx].price_delta ?? 0);
+                                    next[idx] = {
+                                      ...next[idx],
+                                      price_mode: 'absolute',
+                                      price: currentResolved,
+                                    };
+                                  } else {
+                                    next[idx] = {
+                                      ...next[idx],
+                                      price_mode: 'delta',
+                                      price_delta: next[idx].price_delta ?? 0,
+                                    };
+                                  }
+                                  setFormVariants(next);
+                                }}
+                                className="px-2.5 py-1.5 rounded-lg border border-gray-200 text-[11px] font-bold bg-[#FFFBF5] focus:border-[#D4AF37] focus:outline-hidden"
+                              >
+                                <option value="delta">
+                                  {language === 'ar' ? 'إضافة على السعر (+Delta)' : 'Add to Base (+Delta)'}
+                                </option>
+                                <option value="absolute">
+                                  {language === 'ar' ? 'سعر ثابت مباشر (Fixed)' : 'Fixed Price (Absolute)'}
+                                </option>
+                              </select>
+
+                              <input
+                                type="number"
+                                min="0"
+                                max="100000"
+                                step="any"
+                                value={
+                                  variant.price_mode === 'absolute'
+                                    ? variant.price ?? ''
+                                    : variant.price_delta ?? 0
+                                }
+                                onChange={(e) => {
+                                  const raw = e.target.value;
+                                  const num = raw === '' ? 0 : parseFloat(raw);
+                                  const next = [...formVariants];
+                                  if (variant.price_mode === 'absolute') {
+                                    next[idx] = { ...next[idx], price: Number.isFinite(num) ? num : 0 };
+                                  } else {
+                                    next[idx] = { ...next[idx], price_delta: Number.isFinite(num) ? num : 0 };
+                                  }
+                                  setFormVariants(next);
+                                }}
+                                placeholder={variant.price_mode === 'delta' ? '+25' : '120'}
+                                className="px-2.5 py-1.5 rounded-lg border border-gray-200 text-xs font-mono font-bold focus:border-[#D4AF37] focus:outline-hidden"
+                              />
+                            </div>
+                          </div>
+                        );
+                      })}
                     </div>
+
+                    {variantFormError && (
+                      <p className="text-[11px] font-bold text-rose-600 bg-rose-50 px-2.5 py-1.5 rounded-lg border border-rose-200">
+                        {variantFormError}
+                      </p>
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setFormVariants((prev) => [
+                          ...prev,
+                          {
+                            id: `opt-${Date.now().toString(36)}-${prev.length + 1}`,
+                            label_ar: '',
+                            label_en: '',
+                            price_mode: 'delta',
+                            price_delta: 0,
+                            sort_order: prev.length,
+                          },
+                        ]);
+                        setVariantFormError(null);
+                      }}
+                      className="w-full py-2 rounded-xl border border-dashed border-[#D4AF37] text-xs font-bold text-[#8C6212] hover:bg-white transition-colors flex items-center justify-center gap-1 cursor-pointer"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      <span>{language === 'ar' ? 'إضافة خيار جديد' : 'Add Variant Option'}</span>
+                    </button>
                   </div>
                 )}
               </div>
@@ -2248,17 +2541,23 @@ export const OwnerDashboard: React.FC = () => {
 
                 <div className="p-3.5 rounded-xl bg-[#FFFBF5] border border-[#D4AF37]/30 text-xs space-y-1.5">
                   <div className="flex justify-between">
-                    <span>Current Month Total Orders:</span>
+                    <span>{language === 'ar' ? 'طلبات الشهر الحالي:' : 'Current Month Total Orders:'}</span>
                     <span className="font-bold">{currentMonthOrders.length}</span>
                   </div>
                   <div className="flex justify-between">
-                    <span>Current Month Gross Revenue:</span>
+                    <span>{language === 'ar' ? 'إيرادات الشهر الحالي:' : 'Current Month Gross Revenue:'}</span>
                     <span className="font-bold">{currentMonthRevenue.toFixed(2)} EGP</span>
+                  </div>
+                  <div className="flex justify-between text-rose-700">
+                    <span>{language === 'ar' ? 'المصروفات غير المؤرشفة:' : 'Active Unarchived Expenses:'}</span>
+                    <span className="font-bold">
+                      {activeUnarchivedExpenses.length} ({activeUnarchivedExpensesAmount.toFixed(2)} EGP)
+                    </span>
                   </div>
                   <p className="text-[11px] text-amber-900 bg-amber-50 p-2.5 rounded-lg border border-amber-200 mt-1 leading-relaxed">
                     {language === 'ar'
-                      ? 'سيتم توليد ملف إكسيل (.xlsx) بثلاث صفحات (الطلبات، تفاصيل الأصناف، تقارير الورديات) وبدء التنزيل فوراً. وفقط بعد بدء التنزيل، سيتم حذف طلبات هذا الشهر نهائياً من قاعدة البيانات.'
-                      : 'Generates a multi-sheet Excel (.xlsx) file (Orders, Order Items, Shifts Audit) and triggers download. Only after download begins, orders for this month will be permanently deleted from the database.'}
+                      ? 'سيتم توليد ملف إكسيل (.xlsx) بأربع صفحات (الطلبات، تفاصيل الأصناف، تقارير الورديات، جميع المصروفات غير المؤرشفة) وبدء التنزيل فوراً. وفقط بعد بدء التنزيل، سيتم إعادة تعيين طلبات الشهر وأرشفة كافة المصروفات (is_archived = true) مع بقائها في قاعدة البيانات.'
+                      : 'Generates a multi-sheet Excel (.xlsx) file (Orders, Order Items, Shifts Audit, All Unarchived Expenses) and triggers download. Only after download begins, this month’s orders are reset and all active expenses are archived (is_archived = true) while remaining in the database.'}
                   </p>
                 </div>
 
@@ -2302,12 +2601,18 @@ export const OwnerDashboard: React.FC = () => {
                 </h3>
                 <div className="p-3.5 rounded-xl bg-[#FFFBF5] border border-[#D4AF37]/30 text-xs space-y-1.5 text-left">
                   <div className="flex justify-between">
-                    <span>Exported & Deleted Orders:</span>
+                    <span>{language === 'ar' ? 'الطلبات المصدرة والمحذوفة:' : 'Exported & Deleted Orders:'}</span>
                     <span className="font-bold">{exportedSummary.totalOrders}</span>
                   </div>
                   <div className="flex justify-between">
-                    <span>Exported Sales:</span>
+                    <span>{language === 'ar' ? 'المبيعات المصدرة:' : 'Exported Sales:'}</span>
                     <span className="font-bold">{exportedSummary.totalSales.toFixed(2)} EGP</span>
+                  </div>
+                  <div className="flex justify-between text-rose-700">
+                    <span>{language === 'ar' ? 'المصروفات المصدرة والمؤرشفة:' : 'Exported & Archived Expenses:'}</span>
+                    <span className="font-bold">
+                      {exportedSummary.totalExpensesCount ?? 0} ({(exportedSummary.totalExpensesAmount ?? 0).toFixed(2)} EGP)
+                    </span>
                   </div>
                   <div className="flex justify-between font-bold pt-1 border-t text-[#8C6212]">
                     <span>Best Seller:</span>

@@ -1,8 +1,16 @@
 import React, { useState, useMemo } from 'react';
 import { useStore } from '../context/StoreContext';
 import { Logo } from './Logo';
-import { OrderStatus, Expense, Product, OrderType, PaymentMethod, SelectedAddon, CashierStaff } from '../types';
-import { isProductSizeEnabled, SizeKey } from '../utils/productSizes';
+import { OrderStatus, Expense, Product, OrderType, PaymentMethod, SelectedAddon, ProductVariantOption } from '../types';
+import { SizeKey } from '../utils/productSizes';
+import {
+  getProductVariants,
+  hasProductVariants,
+  resolveVariantPrice,
+  getVariantLabel,
+  getProductBasePrice,
+} from '../utils/productVariants';
+import { getGroups, findSubCategoryForProduct, SubCategoryConfig } from '../config/menuStructure';
 import { AuthModal } from './AuthModal';
 import { ProductCustomizeModal } from './ProductCustomizeModal';
 import {
@@ -46,6 +54,8 @@ interface PosCartItem {
   quantity: number;
   selected_addons?: SelectedAddon[];
   selected_size?: SizeKey;
+  variant_id?: string;
+  variant_label?: string;
   addon_total?: number;
   unit_price: number;
 }
@@ -151,6 +161,7 @@ export const CashierDashboard: React.FC = () => {
   const [posDeliveryAddress, setPosDeliveryAddress] = useState<string>('');
   const [posPickupTime, setPosPickupTime] = useState<string>('15-20 Mins');
   const [posTransferPhone, setPosTransferPhone] = useState<string>('');
+  const [posDeliveryFeeInput, setPosDeliveryFeeInput] = useState<string>('');
   const [posNotes, setPosNotes] = useState<string>('');
   const [posErrors, setPosErrors] = useState<Record<string, string>>({});
 
@@ -193,7 +204,9 @@ export const CashierDashboard: React.FC = () => {
   const handleAddToPosCart = (
     product: Product,
     selectedAddons: SelectedAddon[] = [],
-    selectedSize?: SizeKey
+    selectedSize?: SizeKey,
+    selectedVariant?: ProductVariantOption,
+    qtyToAdd = 1
   ) => {
     if (product.stock <= 0) {
       showToast(
@@ -203,27 +216,31 @@ export const CashierDashboard: React.FC = () => {
       return;
     }
 
-    const hasSizes = isProductSizeEnabled(product);
-    let basePrice: number;
-    if (hasSizes && selectedSize) {
-      basePrice = selectedSize === 'large'
-        ? (Number(product.price_large) || product.price)
-        : (Number(product.price_small) || product.price);
-    } else {
-      basePrice = product.discount_price || product.price;
-    }
+    const variants = getProductVariants(product);
+    const chosenVariant: ProductVariantOption | null = selectedVariant
+      ? selectedVariant
+      : variants.length > 0
+      ? (selectedSize === 'large' && variants[1] ? variants[1] : variants[0])
+      : null;
 
-    const addonTotal = selectedAddons.reduce((sum, a) => sum + (Number(a.price) || 0), 0);
+    const basePrice = chosenVariant
+      ? resolveVariantPrice(product, chosenVariant)
+      : getProductBasePrice(product);
+
+    const nonSizeAddons = selectedAddons.filter((a) => a.category !== 'size');
+    const addonTotal = nonSizeAddons.reduce((sum, a) => sum + (Number(a.price) || 0), 0);
     const unitPrice = basePrice + addonTotal;
 
-    const addonKey = selectedAddons.map((a) => a.id).sort().join('_');
-    const sizeKey = selectedSize ? `_${selectedSize}` : '';
-    const itemId = `${product.id}${sizeKey}_${addonKey}`;
+    const variantLabel = chosenVariant ? getVariantLabel(chosenVariant, language) : undefined;
+    const addonKey = nonSizeAddons.map((a) => a.id).sort().join('_');
+    const variantKey = chosenVariant ? `_var-${chosenVariant.id}` : selectedSize ? `_${selectedSize}` : '';
+    const itemId = `${product.id}${variantKey}_${addonKey}`;
 
     setPosCart((prev) => {
       const existing = prev.find((item) => item.id === itemId);
       if (existing) {
-        if (existing.quantity >= product.stock) {
+        const nextQty = existing.quantity + qtyToAdd;
+        if (nextQty > product.stock) {
           showToast(
             language === 'ar'
               ? `الكمية القصوى المتاحة بالمخزون هي ${product.stock}`
@@ -233,17 +250,20 @@ export const CashierDashboard: React.FC = () => {
           return prev;
         }
         return prev.map((item) =>
-          item.id === itemId ? { ...item, quantity: item.quantity + 1 } : item
+          item.id === itemId ? { ...item, quantity: nextQty } : item
         );
       }
+      const cappedQty = Math.min(Math.max(1, qtyToAdd), product.stock);
       return [
         ...prev,
         {
           id: itemId,
           product,
-          quantity: 1,
-          selected_addons: selectedAddons,
+          quantity: cappedQty,
+          selected_addons: nonSizeAddons,
           selected_size: selectedSize,
+          variant_id: chosenVariant?.id,
+          variant_label: variantLabel,
           addon_total: addonTotal,
           unit_price: unitPrice,
         },
@@ -288,7 +308,17 @@ export const CashierDashboard: React.FC = () => {
     return sum;
   }, 0);
 
-  const posDeliveryFee = posOrderType === 'delivery' ? 25 : 0;
+  const parsedDeliveryFee =
+    posDeliveryFeeInput.trim() === '' ? NaN : Number(posDeliveryFeeInput.trim());
+  const isDeliveryFeeValid =
+    posOrderType !== 'delivery' ||
+    (posDeliveryFeeInput.trim() !== '' &&
+      Number.isFinite(parsedDeliveryFee) &&
+      parsedDeliveryFee >= 0 &&
+      parsedDeliveryFee <= 1000);
+
+  const posDeliveryFee =
+    posOrderType === 'delivery' && isDeliveryFeeValid ? parsedDeliveryFee : 0;
   const posTotal = posSubtotal + posDeliveryFee;
 
   const handleCreatePosOrder = (e: React.FormEvent) => {
@@ -316,6 +346,13 @@ export const CashierDashboard: React.FC = () => {
       errors.deliveryAddress = language === 'ar' ? 'يرجى إدخال عنوان التوصيل' : 'Delivery address is required';
     }
 
+    if (posOrderType === 'delivery' && !isDeliveryFeeValid) {
+      errors.deliveryFee =
+        language === 'ar'
+          ? 'يرجى إدخال رسوم التوصيل (من 0 إلى 1000 ج.م)'
+          : 'Please enter a valid delivery fee (0 - 1000 EGP)';
+    }
+
     if (Object.keys(errors).length > 0) {
       setPosErrors(errors);
       return;
@@ -330,6 +367,8 @@ export const CashierDashboard: React.FC = () => {
         unit_price: item.unit_price,
         total_price: item.unit_price * item.quantity,
         image: item.product.image,
+        variant_id: item.variant_id,
+        variant_label: item.variant_label,
         selected_size: item.selected_size,
         selected_addons: item.selected_addons || [],
         addon_total: item.addon_total || 0,
@@ -361,6 +400,7 @@ export const CashierDashboard: React.FC = () => {
       setPosCart([]);
       setPosTableNumber('');
       setPosDeliveryAddress('');
+      setPosDeliveryFeeInput('');
       setPosCustomerName('');
       setPosCustomerPhone('');
       setPosNotes('');
@@ -368,30 +408,90 @@ export const CashierDashboard: React.FC = () => {
     }
   };
 
+  // Build ordered POS category pills synced with Storefront (menuStructure.ts)
+  const categoriesList = useMemo(() => {
+    const orderedSubCats: SubCategoryConfig[] = getGroups().flatMap((g) => g.subCategories);
+    const countsBySubCat: Record<string, number> = {};
+    const extraSubCats: Record<string, SubCategoryConfig> = {};
+
+    products.forEach((p) => {
+      const { subCategory } = findSubCategoryForProduct(p);
+      countsBySubCat[subCategory.id] = (countsBySubCat[subCategory.id] || 0) + 1;
+      if (!orderedSubCats.some((sc) => sc.id === subCategory.id)) {
+        extraSubCats[subCategory.id] = subCategory;
+      }
+    });
+
+    const allSubCats = [...orderedSubCats, ...Object.values(extraSubCats)];
+    return [
+      { id: 'all', labelEn: 'All Categories', labelAr: 'جميع الأقسام', count: products.length },
+      ...allSubCats
+        .filter((sc) => (countsBySubCat[sc.id] || 0) > 0)
+        .map((sc) => ({
+          id: sc.id,
+          labelEn: sc.name_en,
+          labelAr: sc.name_ar,
+          count: countsBySubCat[sc.id] || 0,
+        })),
+    ];
+  }, [products]);
+
   // Filtered Products for POS
   const filteredPosProducts = useMemo(() => {
+    const q = posSearch.toLowerCase().trim();
     return products.filter((p) => {
-      const matchesCategory = posCategory === 'all' || p.category === posCategory;
-      const q = posSearch.toLowerCase().trim();
+      const { subCategory } = findSubCategoryForProduct(p);
+      const matchesCategory = posCategory === 'all' || subCategory.id === posCategory;
       const matchesSearch =
         !q ||
         p.name_en.toLowerCase().includes(q) ||
         p.name_ar.includes(q) ||
-        p.category.toLowerCase().includes(q);
+        p.category.toLowerCase().includes(q) ||
+        subCategory.name_ar.includes(q) ||
+        subCategory.name_en.toLowerCase().includes(q);
       return matchesCategory && matchesSearch;
     });
   }, [products, posCategory, posSearch]);
 
+  // Grouped Sections for POS when viewing 'all'
+  const posProductSections = useMemo(() => {
+    const map = new Map<string, { subCategory: SubCategoryConfig; items: Product[] }>();
+    const orderedIds = getGroups().flatMap((g) => g.subCategories.map((sc) => sc.id));
+
+    filteredPosProducts.forEach((p) => {
+      const { subCategory } = findSubCategoryForProduct(p);
+      const existing = map.get(subCategory.id);
+      if (existing) {
+        existing.items.push(p);
+      } else {
+        map.set(subCategory.id, { subCategory, items: [p] });
+      }
+    });
+
+    const entries = Array.from(map.values());
+    entries.sort((a, b) => {
+      const idxA = orderedIds.indexOf(a.subCategory.id);
+      const idxB = orderedIds.indexOf(b.subCategory.id);
+      const rankA = idxA === -1 ? 999 : idxA;
+      const rankB = idxB === -1 ? 999 : idxB;
+      return rankA - rankB;
+    });
+    return entries;
+  }, [filteredPosProducts]);
+
   // Filtered Products for Read-Only Stock View
   const filteredStockProducts = useMemo(() => {
+    const q = prodSearch.toLowerCase().trim();
     return products.filter((p) => {
-      const matchesCategory = prodCategory === 'all' || p.category === prodCategory;
-      const q = prodSearch.toLowerCase().trim();
+      const { subCategory } = findSubCategoryForProduct(p);
+      const matchesCategory = prodCategory === 'all' || subCategory.id === prodCategory;
       const matchesSearch =
         !q ||
         p.name_en.toLowerCase().includes(q) ||
         p.name_ar.includes(q) ||
-        p.category.toLowerCase().includes(q);
+        p.category.toLowerCase().includes(q) ||
+        subCategory.name_ar.includes(q) ||
+        subCategory.name_en.toLowerCase().includes(q);
       return matchesCategory && matchesSearch;
     });
   }, [products, prodCategory, prodSearch]);
@@ -399,14 +499,25 @@ export const CashierDashboard: React.FC = () => {
   const handleAddExpenseSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     const amount = parseFloat(expAmount);
-    if (!expTitle.trim() || isNaN(amount) || amount <= 0) return;
+    if (!expTitle.trim() || !Number.isFinite(amount) || amount <= 0 || amount > 100000) {
+      showToast(
+        language === 'ar'
+          ? 'يرجى إدخال بيان المصروف ومبلغ صالح أكبر من 0'
+          : 'Please enter expense title and valid amount (> 0)',
+        'warning'
+      );
+      return;
+    }
+
+    const responsibleStaff = activeStaffName.trim() || currentUser?.name || 'Cashier';
 
     addExpense({
       title: expTitle.trim(),
       category: expCategory,
       amount,
       notes: expNotes.trim() || undefined,
-      cashier_name: activeStaffName.trim() || currentUser?.name || 'Cashier',
+      cashier_name: responsibleStaff,
+      staff_name: activeStaffName.trim() || undefined,
     });
 
     setExpTitle('');
@@ -436,16 +547,6 @@ export const CashierDashboard: React.FC = () => {
       setIsEndingShift(false);
     }
   };
-
-  const categoriesList = [
-    { id: 'all', labelEn: 'All Categories', labelAr: 'جميع الأقسام' },
-    { id: 'hot_chocolate', labelEn: 'Hot Chocolate', labelAr: 'الشوكولاتة الساخنة' },
-    { id: 'molten_cakes', labelEn: 'Molten Cakes', labelAr: 'المولتن كيك' },
-    { id: 'crepes_waffles', labelEn: 'Crepes & Waffles', labelAr: 'كريب ووافل' },
-    { id: 'iced_beverages', labelEn: 'Iced Drinks', labelAr: 'المشروبات المثلجة' },
-    { id: 'dessert_boxes', labelEn: 'Dessert Boxes', labelAr: 'علب وبوكسات الحلى' },
-    { id: 'chocolate_bars', labelEn: 'Chocolate Bars', labelAr: 'ألواح الشوكولاتة' },
-  ];
 
   return (
     <div className="min-h-screen bg-[#F4ECDF] text-[#2B140E] flex flex-col selection:bg-[#D4AF37] selection:text-[#1A0A06]">
@@ -762,121 +863,247 @@ export const CashierDashboard: React.FC = () => {
                 </div>
               </div>
 
-              {/* Products Grid */}
-              <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
-                {filteredPosProducts.map((product) => {
-                  const isOutOfStock = product.stock <= 0;
-                  const price = product.discount_price || product.price;
+              {/* Products Grid / Sections (Scrollable inside own desktop container) */}
+              <div className="lg:max-h-[calc(100vh-280px)] lg:overflow-y-auto lg:pe-1 space-y-5">
+                {filteredPosProducts.length === 0 ? (
+                  <div className="p-8 rounded-2xl bg-white border border-[#D4AF37]/20 text-center text-xs text-gray-500">
+                    {language === 'ar' ? 'لا توجد منتجات تطابق البحث' : 'No items match your search'}
+                  </div>
+                ) : posCategory === 'all' ? (
+                  posProductSections.map((section) => (
+                    <div key={section.subCategory.id} className="space-y-2.5">
+                      {/* Sticky Section Heading */}
+                      <div className="sticky top-0 z-10 bg-[#F4ECDF]/95 backdrop-blur-xs py-2 px-1 border-b border-[#D4AF37]/30 flex items-center justify-between">
+                        <h3 className="text-xs sm:text-sm font-black text-[#2B140E]">
+                          {language === 'ar' ? section.subCategory.name_ar : section.subCategory.name_en}
+                        </h3>
+                        <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-[#D4AF37]/20 text-[#8C6212]">
+                          {section.items.length}
+                        </span>
+                      </div>
 
-                  return (
-                    <div
-                      key={product.id}
-                      onClick={() => !isOutOfStock && setCustomizingProduct(product)}
-                      className={`p-3 rounded-2xl border transition-all flex flex-col justify-between select-none ${
-                        isOutOfStock
-                          ? 'bg-gray-50 border-gray-200 opacity-60 cursor-not-allowed'
-                          : 'bg-white border-[#D4AF37]/25 hover:border-[#D4AF37] hover:shadow-md cursor-pointer active:scale-98'
-                      }`}
-                    >
-                      <div>
-                        {/* Image Thumbnail */}
-                        <div className="w-full h-24 rounded-xl overflow-hidden bg-[#2B140E]/5 mb-2 relative">
-                          {product.image ? (
-                            <img
-                              src={product.image}
-                              alt={product.name_en}
-                              referrerPolicy="no-referrer"
-                              className="w-full h-full object-cover"
-                            />
-                          ) : (
-                            <div className="w-full h-full flex items-center justify-center text-gray-300">
-                              <Package className="w-6 h-6" />
-                            </div>
-                          )}
-                          {/* Stock Pill Badge */}
-                          <div className="absolute top-1.5 right-1.5">
-                            <span
-                              className={`text-[9px] font-black px-1.5 py-0.5 rounded-md ${
+                      <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+                        {section.items.map((product) => {
+                          const isOutOfStock = product.stock <= 0;
+                          const variants = getProductVariants(product);
+                          const hasVars = variants.length > 0;
+                          const displayPrice = hasVars
+                            ? resolveVariantPrice(product, variants[0])
+                            : getProductBasePrice(product);
+
+                          return (
+                            <div
+                              key={product.id}
+                              onClick={() => !isOutOfStock && setCustomizingProduct(product)}
+                              className={`p-3 rounded-2xl border transition-all flex flex-col justify-between select-none ${
                                 isOutOfStock
-                                  ? 'bg-rose-600 text-white'
-                                  : product.stock <= 10
-                                  ? 'bg-amber-500 text-white'
-                                  : 'bg-emerald-600 text-white'
+                                  ? 'bg-gray-50 border-gray-200 opacity-60 cursor-not-allowed'
+                                  : 'bg-white border-[#D4AF37]/25 hover:border-[#D4AF37] hover:shadow-md cursor-pointer active:scale-98'
                               }`}
                             >
-                              {isOutOfStock
-                                ? language === 'ar' ? 'نفد' : 'Out'
-                                : `${product.stock} ${language === 'ar' ? 'متاح' : 'left'}`}
-                            </span>
-                          </div>
-                        </div>
+                              <div>
+                                <div className="w-full h-24 rounded-xl overflow-hidden bg-[#2B140E]/5 mb-2 relative">
+                                  {product.image ? (
+                                    <img
+                                      src={product.image}
+                                      alt={product.name_en}
+                                      referrerPolicy="no-referrer"
+                                      className="w-full h-full object-cover"
+                                    />
+                                  ) : (
+                                    <div className="w-full h-full flex items-center justify-center text-gray-300">
+                                      <Package className="w-6 h-6" />
+                                    </div>
+                                  )}
+                                  <div className="absolute top-1.5 right-1.5">
+                                    <span
+                                      className={`text-[9px] font-black px-1.5 py-0.5 rounded-md ${
+                                        isOutOfStock
+                                          ? 'bg-rose-600 text-white'
+                                          : product.stock <= 10
+                                          ? 'bg-amber-500 text-white'
+                                          : 'bg-emerald-600 text-white'
+                                      }`}
+                                    >
+                                      {isOutOfStock
+                                        ? language === 'ar' ? 'نفد' : 'Out'
+                                        : `${product.stock} ${language === 'ar' ? 'متاح' : 'left'}`}
+                                    </span>
+                                  </div>
+                                </div>
 
-                        {/* Product Title */}
-                        <h4 className="text-xs font-bold text-[#2B140E] line-clamp-1">
-                          {language === 'ar' ? product.name_ar : product.name_en}
-                        </h4>
-                        <p className="text-[10px] text-gray-400 capitalize">
-                          {product.category.replace('_', ' ')}
-                        </p>
-                      </div>
+                                <h4 className="text-xs font-bold text-[#2B140E] line-clamp-1">
+                                  {language === 'ar' ? product.name_ar : product.name_en}
+                                </h4>
+                                <p className="text-[10px] text-gray-400 truncate">
+                                  {hasVars
+                                    ? variants.map((v) => getVariantLabel(v, language)).join(' / ')
+                                    : (language === 'ar' ? section.subCategory.name_ar : section.subCategory.name_en)}
+                                </p>
+                              </div>
 
-                      {/* Price & Action Buttons */}
-                      <div className="flex items-center justify-between pt-2 mt-2 border-t border-gray-100 gap-1">
-                        <div className="flex items-baseline gap-1">
-                          <span className="text-xs font-black text-[#2B140E]">
-                            {price}
-                          </span>
-                          <span className="text-[10px] text-[#8C6212] font-bold">EGP</span>
-                        </div>
+                              <div className="flex items-center justify-between pt-2 mt-2 border-t border-gray-100 gap-1">
+                                <div className="flex items-baseline gap-1">
+                                  <span className="text-xs font-black text-[#2B140E]">
+                                    {displayPrice}
+                                  </span>
+                                  <span className="text-[10px] text-[#8C6212] font-bold">EGP</span>
+                                </div>
 
-                        <div className="flex items-center gap-1">
-                          {/* Quick standard add */}
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              if (!isOutOfStock) {
-                                if (isProductSizeEnabled(product)) {
-                                  setCustomizingProduct(product);
-                                } else {
-                                  handleAddToPosCart(product);
-                                }
-                              }
-                            }}
-                            title={language === 'ar' ? 'إضافة سريعة' : 'Quick Add'}
-                            className="w-6 h-6 rounded-lg bg-gray-100 hover:bg-[#D4AF37]/30 text-[#2B140E] flex items-center justify-center transition-colors"
-                          >
-                            <Plus className="w-3.5 h-3.5" />
-                          </button>
-                          {/* Customize with sizes & add-ons */}
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              if (!isOutOfStock) setCustomizingProduct(product);
-                            }}
-                            title={language === 'ar' ? 'تخصيص الحجم والإضافات' : 'Customize Size & Add-ons'}
-                            className="px-2 py-1 rounded-lg bg-[#2B140E] text-[#F7E7A9] text-[10px] font-bold flex items-center gap-0.5 hover:bg-[#1A0A06] transition-colors"
-                          >
-                            <Sparkles className="w-2.5 h-2.5 text-[#D4AF37]" />
-                            <span>{language === 'ar' ? 'خيارات' : 'Add-ons'}</span>
-                          </button>
-                        </div>
+                                <div className="flex items-center gap-1">
+                                  <button
+                                    type="button"
+                                    disabled={isOutOfStock}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      if (!isOutOfStock) {
+                                        if (hasProductVariants(product)) {
+                                          setCustomizingProduct(product);
+                                        } else {
+                                          handleAddToPosCart(product);
+                                        }
+                                      }
+                                    }}
+                                    title={language === 'ar' ? 'إضافة سريعة' : 'Quick Add'}
+                                    className="w-6 h-6 rounded-lg bg-gray-100 hover:bg-[#D4AF37]/30 text-[#2B140E] flex items-center justify-center transition-colors disabled:opacity-40"
+                                  >
+                                    <Plus className="w-3.5 h-3.5" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={isOutOfStock}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      if (!isOutOfStock) setCustomizingProduct(product);
+                                    }}
+                                    title={language === 'ar' ? 'تخصيص الحجم والإضافات' : 'Customize Size & Add-ons'}
+                                    className="px-2 py-1 rounded-lg bg-[#2B140E] text-[#F7E7A9] text-[10px] font-bold flex items-center gap-0.5 hover:bg-[#1A0A06] transition-colors disabled:opacity-40"
+                                  >
+                                    <Sparkles className="w-2.5 h-2.5 text-[#D4AF37]" />
+                                    <span>{language === 'ar' ? 'خيارات' : 'Add-ons'}</span>
+                                  </button>
+                                </div>
+                              </div>
+                            </div>
+                          );
+                        })}
                       </div>
                     </div>
-                  );
-                })}
-              </div>
+                  ))
+                ) : (
+                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+                    {filteredPosProducts.map((product) => {
+                      const isOutOfStock = product.stock <= 0;
+                      const variants = getProductVariants(product);
+                      const hasVars = variants.length > 0;
+                      const displayPrice = hasVars
+                        ? resolveVariantPrice(product, variants[0])
+                        : getProductBasePrice(product);
+                      const { subCategory } = findSubCategoryForProduct(product);
 
-              {filteredPosProducts.length === 0 && (
-                <div className="p-8 rounded-2xl bg-white border border-[#D4AF37]/20 text-center text-xs text-gray-500">
-                  {language === 'ar' ? 'لا توجد منتجات تطابق البحث' : 'No items match your search'}
-                </div>
-              )}
+                      return (
+                        <div
+                          key={product.id}
+                          onClick={() => !isOutOfStock && setCustomizingProduct(product)}
+                          className={`p-3 rounded-2xl border transition-all flex flex-col justify-between select-none ${
+                            isOutOfStock
+                              ? 'bg-gray-50 border-gray-200 opacity-60 cursor-not-allowed'
+                              : 'bg-white border-[#D4AF37]/25 hover:border-[#D4AF37] hover:shadow-md cursor-pointer active:scale-98'
+                          }`}
+                        >
+                          <div>
+                            <div className="w-full h-24 rounded-xl overflow-hidden bg-[#2B140E]/5 mb-2 relative">
+                              {product.image ? (
+                                <img
+                                  src={product.image}
+                                  alt={product.name_en}
+                                  referrerPolicy="no-referrer"
+                                  className="w-full h-full object-cover"
+                                />
+                              ) : (
+                                <div className="w-full h-full flex items-center justify-center text-gray-300">
+                                  <Package className="w-6 h-6" />
+                                </div>
+                              )}
+                              <div className="absolute top-1.5 right-1.5">
+                                <span
+                                  className={`text-[9px] font-black px-1.5 py-0.5 rounded-md ${
+                                    isOutOfStock
+                                      ? 'bg-rose-600 text-white'
+                                      : product.stock <= 10
+                                      ? 'bg-amber-500 text-white'
+                                      : 'bg-emerald-600 text-white'
+                                  }`}
+                                >
+                                  {isOutOfStock
+                                    ? language === 'ar' ? 'نفد' : 'Out'
+                                    : `${product.stock} ${language === 'ar' ? 'متاح' : 'left'}`}
+                                </span>
+                              </div>
+                            </div>
+
+                            <h4 className="text-xs font-bold text-[#2B140E] line-clamp-1">
+                              {language === 'ar' ? product.name_ar : product.name_en}
+                            </h4>
+                            <p className="text-[10px] text-gray-400 truncate">
+                              {hasVars
+                                ? variants.map((v) => getVariantLabel(v, language)).join(' / ')
+                                : (language === 'ar' ? subCategory.name_ar : subCategory.name_en)}
+                            </p>
+                          </div>
+
+                          <div className="flex items-center justify-between pt-2 mt-2 border-t border-gray-100 gap-1">
+                            <div className="flex items-baseline gap-1">
+                              <span className="text-xs font-black text-[#2B140E]">
+                                {displayPrice}
+                              </span>
+                              <span className="text-[10px] text-[#8C6212] font-bold">EGP</span>
+                            </div>
+
+                            <div className="flex items-center gap-1">
+                              <button
+                                type="button"
+                                disabled={isOutOfStock}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  if (!isOutOfStock) {
+                                    if (hasProductVariants(product)) {
+                                      setCustomizingProduct(product);
+                                    } else {
+                                      handleAddToPosCart(product);
+                                    }
+                                  }
+                                }}
+                                title={language === 'ar' ? 'إضافة سريعة' : 'Quick Add'}
+                                className="w-6 h-6 rounded-lg bg-gray-100 hover:bg-[#D4AF37]/30 text-[#2B140E] flex items-center justify-center transition-colors disabled:opacity-40"
+                              >
+                                <Plus className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isOutOfStock}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  if (!isOutOfStock) setCustomizingProduct(product);
+                                }}
+                                title={language === 'ar' ? 'تخصيص الحجم والإضافات' : 'Customize Size & Add-ons'}
+                                className="px-2 py-1 rounded-lg bg-[#2B140E] text-[#F7E7A9] text-[10px] font-bold flex items-center gap-0.5 hover:bg-[#1A0A06] transition-colors disabled:opacity-40"
+                              >
+                                <Sparkles className="w-2.5 h-2.5 text-[#D4AF37]" />
+                                <span>{language === 'ar' ? 'خيارات' : 'Add-ons'}</span>
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
             </div>
 
-            {/* Right: Active Order Ticket & Checkout (5 Cols on desktop) */}
-            <div className="lg:col-span-5 bg-white rounded-3xl border-2 border-[#D4AF37]/40 shadow-xl p-5 space-y-4">
+            {/* Right: Active Order Ticket & Checkout (5 Cols on desktop, sticky) */}
+            <div className="lg:col-span-5 lg:sticky lg:top-4 bg-white rounded-3xl border-2 border-[#D4AF37]/40 shadow-xl p-5 space-y-4">
               <div className="flex items-center justify-between border-b border-gray-100 pb-3">
                 <div className="flex items-center gap-2">
                   <div className="p-2 rounded-xl bg-[#2B140E] text-[#D4AF37]">
@@ -925,17 +1152,24 @@ export const CashierDashboard: React.FC = () => {
                           <p className="text-xs font-bold text-[#2B140E] truncate">
                             {language === 'ar' ? item.product.name_ar : item.product.name_en}
                           </p>
-                          {item.selected_addons && item.selected_addons.length > 0 && (
+                          {(item.variant_label || (item.selected_addons && item.selected_addons.length > 0)) && (
                             <div className="flex flex-wrap gap-1 mt-1">
-                              {item.selected_addons.map((a) => (
-                                <span
-                                  key={a.id}
-                                  className="text-[9px] font-semibold bg-[#2B140E]/5 text-[#2B140E] px-1.5 py-0.5 rounded border border-[#D4AF37]/30"
-                                >
-                                  {language === 'ar' ? a.name_ar : a.name_en}
-                                  {a.price > 0 && ` (+${a.price})`}
+                              {item.variant_label && (
+                                <span className="text-[9px] font-bold bg-[#2B140E] text-[#F7E7A9] px-1.5 py-0.5 rounded">
+                                  {item.variant_label}
                                 </span>
-                              ))}
+                              )}
+                              {item.selected_addons
+                                ?.filter((a) => !(item.variant_label && a.category === 'size'))
+                                .map((a) => (
+                                  <span
+                                    key={a.id}
+                                    className="text-[9px] font-semibold bg-[#2B140E]/5 text-[#2B140E] px-1.5 py-0.5 rounded border border-[#D4AF37]/30"
+                                  >
+                                    {language === 'ar' ? a.name_ar : a.name_en}
+                                    {a.price > 0 && ` (+${a.price})`}
+                                  </span>
+                                ))}
                             </div>
                           )}
                           <p className="text-[10px] text-[#8C6212] font-semibold font-mono mt-0.5">
@@ -1017,7 +1251,10 @@ export const CashierDashboard: React.FC = () => {
                   <div className="grid grid-cols-3 gap-1.5">
                     <button
                       type="button"
-                      onClick={() => setPosOrderType('on-site')}
+                      onClick={() => {
+                        setPosOrderType('on-site');
+                        setPosDeliveryFeeInput('');
+                      }}
                       className={`py-1.5 rounded-xl text-xs font-bold transition-colors ${
                         posOrderType === 'on-site'
                           ? 'bg-[#2B140E] text-[#F7E7A9]'
@@ -1028,7 +1265,10 @@ export const CashierDashboard: React.FC = () => {
                     </button>
                     <button
                       type="button"
-                      onClick={() => setPosOrderType('pickup')}
+                      onClick={() => {
+                        setPosOrderType('pickup');
+                        setPosDeliveryFeeInput('');
+                      }}
                       className={`py-1.5 rounded-xl text-xs font-bold transition-colors ${
                         posOrderType === 'pickup'
                           ? 'bg-[#2B140E] text-[#F7E7A9]'
@@ -1087,6 +1327,41 @@ export const CashierDashboard: React.FC = () => {
                       />
                       {posErrors.deliveryAddress && (
                         <p className="text-[10px] text-rose-600 mt-0.5">{posErrors.deliveryAddress}</p>
+                      )}
+                    </div>
+
+                    <div>
+                      <label className="text-[11px] font-bold text-[#2B140E] block mb-1">
+                        {language === 'ar' ? 'رسوم التوصيل (ج.م)' : 'Delivery Fee (EGP)'} *
+                      </label>
+                      <input
+                        id="pos-delivery-fee-input"
+                        type="number"
+                        required
+                        min="0"
+                        max="1000"
+                        step="any"
+                        value={posDeliveryFeeInput}
+                        onChange={(e) => {
+                          setPosDeliveryFeeInput(e.target.value);
+                          if (posErrors.deliveryFee) {
+                            setPosErrors((prev) => {
+                              const next = { ...prev };
+                              delete next.deliveryFee;
+                              return next;
+                            });
+                          }
+                        }}
+                        placeholder={language === 'ar' ? 'أدخل الرسوم (مثال: 25 أو 0 للمجاني)' : 'Enter fee (e.g. 25 or 0 for free)'}
+                        className="w-full px-3 py-1.5 rounded-xl border-2 border-[#D4AF37]/50 bg-[#FFFBF5] text-xs font-mono font-bold text-[#2B140E] focus:border-[#D4AF37] focus:outline-hidden"
+                      />
+                      {!isDeliveryFeeValid && (
+                        <p className="text-[10px] text-rose-600 mt-0.5 font-semibold">
+                          {posErrors.deliveryFee ||
+                            (language === 'ar'
+                              ? 'مطلوب: أدخل رسوم التوصيل (0 - 1000 ج.م)'
+                              : 'Required: enter delivery fee (0 - 1000 EGP)')}
+                        </p>
                       )}
                     </div>
                   </div>
@@ -1188,7 +1463,7 @@ export const CashierDashboard: React.FC = () => {
                     <span>{t.subtotal}:</span>
                     <span className="font-mono font-bold">{posSubtotal} EGP</span>
                   </div>
-                  {posDeliveryFee > 0 && (
+                  {posOrderType === 'delivery' && isDeliveryFeeValid && (
                     <div className="flex justify-between text-gray-600">
                       <span>{t.deliveryFee}:</span>
                       <span className="font-mono font-bold">{posDeliveryFee} EGP</span>
@@ -1209,7 +1484,7 @@ export const CashierDashboard: React.FC = () => {
                 {/* Submit Order Button */}
                 <button
                   type="submit"
-                  disabled={posCart.length === 0}
+                  disabled={posCart.length === 0 || (posOrderType === 'delivery' && !isDeliveryFeeValid)}
                   className="w-full py-3 rounded-2xl text-xs font-black transition-all shadow-md active:scale-98 flex items-center justify-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed text-[#1A0A06]"
                   style={{
                     background: 'linear-gradient(135deg, #D4AF37 0%, #B8911F 100%)',
@@ -1341,25 +1616,37 @@ export const CashierDashboard: React.FC = () => {
 
                       {/* Order Items Preview */}
                       <div className="text-xs space-y-1.5">
-                        {order.items.map((i, idx) => (
-                          <div key={idx} className="text-gray-700 text-[11px]">
-                            <div className="flex justify-between">
-                              <span className="font-semibold">
-                                {i.quantity}× {language === 'ar' ? i.product_name_ar : i.product_name_en}
-                              </span>
-                              <span className="font-mono font-semibold">{i.total_price} EGP</span>
-                            </div>
-                            {i.selected_addons && i.selected_addons.length > 0 && (
-                              <div className="text-[10px] text-[#8C6212] flex flex-wrap gap-1 mt-0.5">
-                                {i.selected_addons.map((a) => (
-                                  <span key={a.id} className="bg-amber-50 px-1 rounded border border-amber-200">
-                                    +{language === 'ar' ? a.name_ar : a.name_en}
+                        {order.items.map((i, idx) => {
+                          const extraAddons = (i.selected_addons || []).filter(
+                            (a) => !(i.variant_label && a.category === 'size')
+                          );
+                          return (
+                            <div key={idx} className="text-gray-700 text-[11px]">
+                              <div className="flex justify-between gap-2">
+                                <span className="font-semibold flex flex-wrap items-center gap-1">
+                                  <span>
+                                    {i.quantity}× {language === 'ar' ? i.product_name_ar : i.product_name_en}
                                   </span>
-                                ))}
+                                  {i.variant_label && (
+                                    <span className="text-[10px] px-1.5 py-0.2 rounded bg-[#2B140E] text-[#F7E7A9] font-bold">
+                                      {i.variant_label}
+                                    </span>
+                                  )}
+                                </span>
+                                <span className="font-mono font-semibold shrink-0">{i.total_price} EGP</span>
                               </div>
-                            )}
-                          </div>
-                        ))}
+                              {extraAddons.length > 0 && (
+                                <div className="text-[10px] text-[#8C6212] flex flex-wrap gap-1 mt-0.5">
+                                  {extraAddons.map((a) => (
+                                    <span key={a.id} className="bg-amber-50 px-1 rounded border border-amber-200">
+                                      +{language === 'ar' ? a.name_ar : a.name_en}
+                                    </span>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
                       </div>
 
                       {/* Payment Verification pill & Total */}
@@ -1494,7 +1781,19 @@ export const CashierDashboard: React.FC = () => {
                             {p.category.replace('_', ' ')}
                           </td>
                           <td className="p-3 font-mono font-bold">
-                            {p.discount_price ? (
+                            {hasProductVariants(p) ? (
+                              <div className="flex flex-wrap gap-1">
+                                {getProductVariants(p).map((v) => (
+                                  <span
+                                    key={v.id}
+                                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-50 border border-[#D4AF37]/30 text-[10px] text-[#2B140E]"
+                                  >
+                                    <span>{getVariantLabel(v, language)}:</span>
+                                    <span>{resolveVariantPrice(p, v)} {t.priceCurrency}</span>
+                                  </span>
+                                ))}
+                              </div>
+                            ) : p.discount_price ? (
                               <div>
                                 <span className="text-emerald-700">{p.discount_price} EGP</span>
                                 <span className="text-gray-400 line-through text-[10px] ml-1.5">
@@ -1567,6 +1866,14 @@ export const CashierDashboard: React.FC = () => {
                         <span className="capitalize px-2 py-0.5 rounded-md bg-gray-100 font-medium text-[10px]">
                           {exp.category.replace('_', ' ')}
                         </span>
+                        {(exp.staff_name || exp.cashier_name) && (
+                          <>
+                            <span>•</span>
+                            <span className="text-[10px] font-bold text-[#8C6212] bg-amber-50 px-1.5 py-0.5 rounded border border-[#D4AF37]/30">
+                              {exp.staff_name || exp.cashier_name}
+                            </span>
+                          </>
+                        )}
                         <span>•</span>
                         <span className="text-[11px]">{new Date(exp.created_at).toLocaleTimeString()}</span>
                         {exp.notes && (
@@ -1874,16 +2181,14 @@ export const CashierDashboard: React.FC = () => {
         </div>
       )}
 
-      {/* MODAL 3: PRODUCT CUSTOMIZATION (SIZES & ADD-ONS FOR POS) */}
+      {/* MODAL 3: PRODUCT CUSTOMIZATION (VARIANTS & ADD-ONS FOR POS) */}
       {customizingProduct && (
         <ProductCustomizeModal
           product={customizingProduct}
           isOpen={!!customizingProduct}
           onClose={() => setCustomizingProduct(null)}
-          onConfirm={(product, quantity, selectedAddons, selectedSize) => {
-            for (let i = 0; i < quantity; i++) {
-              handleAddToPosCart(product, selectedAddons, selectedSize);
-            }
+          onConfirm={(product, quantity, selectedAddons, selectedSize, selectedVariant) => {
+            handleAddToPosCart(product, selectedAddons, selectedSize, selectedVariant, quantity);
             setCustomizingProduct(null);
           }}
           confirmButtonText={language === 'ar' ? 'إضافة للطلب' : 'Add to Ticket'}

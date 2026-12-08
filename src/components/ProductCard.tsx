@@ -1,17 +1,19 @@
-import React, { useState } from 'react';
-import { Product, SelectedAddon } from '../types';
+import React, { useState, useMemo, useEffect } from 'react';
+import { Product, ProductVariantOption, SelectedAddon } from '../types';
 import { useStore } from '../context/StoreContext';
 import { Plus, Minus, Check, Flame, Sparkles, AlertCircle, SlidersHorizontal } from 'lucide-react';
 import { ProductCustomizeModal } from './ProductCustomizeModal';
+import { SizeKey } from '../utils/productSizes';
 import {
-  isProductSizeEnabled,
-  getProductSizeLabels,
-  SizeKey,
-} from '../utils/productSizes';
+  getProductVariants,
+  resolveVariantPrice,
+  getVariantLabel,
+  getProductBasePrice,
+} from '../utils/productVariants';
 
 interface ProductCardProps {
   product: Product;
-  onCustomize?: (product: Product, selectedSize?: SizeKey) => void;
+  onCustomize?: (product: Product, selectedVariant?: ProductVariantOption | SizeKey) => void;
 }
 
 export const ProductCard: React.FC<ProductCardProps> = ({ product, onCustomize }) => {
@@ -20,19 +22,28 @@ export const ProductCard: React.FC<ProductCardProps> = ({ product, onCustomize }
   const [justAdded, setJustAdded] = useState(false);
   const [isCustomizeOpen, setIsCustomizeOpen] = useState(false);
 
-  const hasSizes = isProductSizeEnabled(product);
-  const sizeLabels = hasSizes ? getProductSizeLabels(product) : null;
-  const [selectedSize, setSelectedSize] = useState<SizeKey>('small');
+  const variants = useMemo(() => getProductVariants(product), [product]);
+  const hasVariants = variants.length > 0;
+  const [selectedVariantId, setSelectedVariantId] = useState<string>(() => variants[0]?.id || '');
+
+  useEffect(() => {
+    if (variants.length > 0 && !variants.some((v) => v.id === selectedVariantId)) {
+      setSelectedVariantId(variants[0].id);
+    }
+  }, [variants, selectedVariantId]);
+
+  const activeVariant = hasVariants
+    ? variants.find((v) => v.id === selectedVariantId) || variants[0]
+    : null;
 
   const isSoldOut = product.stock <= 0;
   const isLowStock = product.stock > 0 && product.stock <= 5;
-  const hasDiscount = !hasSizes && Boolean(product.discount_price && product.discount_price < product.price);
+  const hasDiscount = !hasVariants && Boolean(product.discount_price && product.discount_price < product.price);
 
-  const currentPrice = hasSizes
-    ? (selectedSize === 'large'
-        ? Number(product.price_large) || product.price
-        : Number(product.price_small) || product.price)
-    : (hasDiscount ? product.discount_price! : product.price);
+  const currentPrice = activeVariant
+    ? resolveVariantPrice(product, activeVariant)
+    : getProductBasePrice(product);
+
   const originalPrice = product.price;
   const discountPercent = hasDiscount
     ? Math.round(((originalPrice - (product.discount_price || 0)) / originalPrice) * 100)
@@ -41,7 +52,7 @@ export const ProductCard: React.FC<ProductCardProps> = ({ product, onCustomize }
   const handleOpenCustomize = () => {
     if (isSoldOut) return;
     if (onCustomize) {
-      onCustomize(product, hasSizes ? selectedSize : undefined);
+      onCustomize(product, activeVariant ?? undefined);
     } else {
       setIsCustomizeOpen(true);
     }
@@ -51,10 +62,11 @@ export const ProductCard: React.FC<ProductCardProps> = ({ product, onCustomize }
     prod: Product,
     qty: number,
     addons: SelectedAddon[],
-    confirmedSize?: SizeKey
+    confirmedSize?: SizeKey,
+    confirmedVariant?: ProductVariantOption
   ) => {
-    const effectiveSize = confirmedSize || (hasSizes ? selectedSize : undefined);
-    const success = addToCart(prod, qty, addons, effectiveSize);
+    const effectiveChoice = confirmedVariant || confirmedSize || activeVariant || undefined;
+    const success = addToCart(prod, qty, addons, effectiveChoice);
     if (success) {
       setJustAdded(true);
       setTimeout(() => setJustAdded(false), 1200);
@@ -91,7 +103,6 @@ export const ProductCard: React.FC<ProductCardProps> = ({ product, onCustomize }
         {/* Badges container */}
         <div className="absolute top-2.5 left-2.5 right-2.5 flex items-start justify-between gap-1.5 pointer-events-none">
           <div className="flex flex-col gap-1">
-            {/* Best Seller Badge */}
             {product.is_best_seller && (
               <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[10px] font-black uppercase tracking-wider bg-[#D4AF37] text-[#1A0A06] shadow-sm">
                 <Flame className="w-3 h-3 fill-[#1A0A06]" />
@@ -99,7 +110,6 @@ export const ProductCard: React.FC<ProductCardProps> = ({ product, onCustomize }
               </span>
             )}
 
-            {/* Discount Badge */}
             {hasDiscount && (
               <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[10px] font-black uppercase tracking-wider bg-[#E53E3E] text-white shadow-sm">
                 <Sparkles className="w-3 h-3" />
@@ -110,7 +120,6 @@ export const ProductCard: React.FC<ProductCardProps> = ({ product, onCustomize }
             )}
           </div>
 
-          {/* Sold Out / Low Stock Indicator */}
           <div>
             {isSoldOut ? (
               <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-black uppercase tracking-wider bg-[#C53030] text-white shadow-md">
@@ -141,7 +150,6 @@ export const ProductCard: React.FC<ProductCardProps> = ({ product, onCustomize }
       {/* Content & Details */}
       <div className="flex flex-col flex-1 p-4 justify-between gap-3">
         <div>
-          {/* Product Name */}
           <h3
             className="text-base sm:text-lg font-bold text-[#2B140E] line-clamp-1 leading-snug group-hover:text-[#8C6212] transition-colors"
             style={{ fontFamily: language === 'ar' ? "'Cairo', sans-serif" : "'Cinzel', serif" }}
@@ -149,51 +157,41 @@ export const ProductCard: React.FC<ProductCardProps> = ({ product, onCustomize }
             {language === 'ar' ? product.name_ar : product.name_en}
           </h3>
 
-          {/* Description */}
           <p className="mt-1 text-xs text-[#2B140E]/70 line-clamp-2 leading-relaxed">
             {language === 'ar' ? product.description_ar : product.description_en}
           </p>
         </div>
 
-        {/* Optional Size / Pieces Selector (Only shown if sizes are enabled) */}
-        {hasSizes && sizeLabels && !isSoldOut && (
-          <div className="flex items-center gap-1.5 p-1 bg-[#2B140E]/5 rounded-xl border border-[#D4AF37]/20">
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                setSelectedSize('small');
-              }}
-              className={`flex-1 py-1.5 px-2 rounded-lg text-xs font-bold transition-all text-center flex items-center justify-center gap-1 cursor-pointer ${
-                selectedSize === 'small'
-                  ? 'bg-[#2B140E] text-[#F7E7A9] shadow-xs'
-                  : 'text-[#2B140E]/80 hover:text-[#2B140E] hover:bg-white/60'
-              }`}
-            >
-              <span>{language === 'ar' ? sizeLabels.small.shortAr : sizeLabels.small.shortEn}</span>
-              <span className="text-[10px] opacity-80 font-mono">({product.price_small})</span>
-            </button>
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                setSelectedSize('large');
-              }}
-              className={`flex-1 py-1.5 px-2 rounded-lg text-xs font-bold transition-all text-center flex items-center justify-center gap-1 cursor-pointer ${
-                selectedSize === 'large'
-                  ? 'bg-[#2B140E] text-[#F7E7A9] shadow-xs'
-                  : 'text-[#2B140E]/80 hover:text-[#2B140E] hover:bg-white/60'
-              }`}
-            >
-              <span>{language === 'ar' ? sizeLabels.large.shortAr : sizeLabels.large.shortEn}</span>
-              <span className="text-[10px] opacity-80 font-mono">({product.price_large})</span>
-            </button>
+        {/* Unified Per-Product Variant Selector (Only shown if variants are enabled) */}
+        {hasVariants && !isSoldOut && (
+          <div className="flex flex-wrap items-center gap-1.5 p-1 bg-[#2B140E]/5 rounded-xl border border-[#D4AF37]/20">
+            {variants.map((variant) => {
+              const isSelected = activeVariant?.id === variant.id;
+              const priceVal = resolveVariantPrice(product, variant);
+              return (
+                <button
+                  key={variant.id}
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setSelectedVariantId(variant.id);
+                  }}
+                  className={`flex-1 min-w-[70px] py-1.5 px-2 rounded-lg text-xs font-bold transition-all text-center flex items-center justify-center gap-1 cursor-pointer ${
+                    isSelected
+                      ? 'bg-[#2B140E] text-[#F7E7A9] shadow-xs'
+                      : 'text-[#2B140E]/80 hover:text-[#2B140E] hover:bg-white/60'
+                  }`}
+                >
+                  <span className="truncate">{getVariantLabel(variant, language)}</span>
+                  <span className="text-[10px] opacity-80 font-mono">({priceVal})</span>
+                </button>
+              );
+            })}
           </div>
         )}
 
         {/* Price & Add to Cart Controls */}
         <div className="pt-3 border-t border-[#D4AF37]/15 flex items-center justify-between gap-2">
-          {/* Price Layout (Supports Discount original crossed out) */}
           <div className="flex flex-col">
             {hasDiscount && (
               <span className="text-[11px] text-gray-400 line-through font-semibold leading-none">
@@ -210,7 +208,6 @@ export const ProductCard: React.FC<ProductCardProps> = ({ product, onCustomize }
             </div>
           </div>
 
-          {/* Action Button & Quantity Stepper */}
           {isSoldOut ? (
             <button
               disabled
@@ -220,7 +217,6 @@ export const ProductCard: React.FC<ProductCardProps> = ({ product, onCustomize }
             </button>
           ) : (
             <div className="flex items-center gap-1.5">
-              {/* Stepper */}
               <div className="flex items-center border border-[#D4AF37]/30 rounded-lg bg-[#FFFBF5] overflow-hidden">
                 <button
                   onClick={() => setQuantity((q) => Math.max(1, q - 1))}
@@ -241,7 +237,6 @@ export const ProductCard: React.FC<ProductCardProps> = ({ product, onCustomize }
                 </button>
               </div>
 
-              {/* Add Button */}
               <button
                 id={`add-btn-${product.id}`}
                 onClick={handleOpenCustomize}
@@ -270,11 +265,11 @@ export const ProductCard: React.FC<ProductCardProps> = ({ product, onCustomize }
         </div>
       </div>
 
-      {/* Product Customization Modal (Fallback when onCustomize not provided) */}
       {!onCustomize && isCustomizeOpen && (
         <ProductCustomizeModal
           product={product}
           isOpen={isCustomizeOpen}
+          initialVariant={activeVariant ?? undefined}
           onClose={() => setIsCustomizeOpen(false)}
           onConfirm={handleConfirmCustomize}
         />

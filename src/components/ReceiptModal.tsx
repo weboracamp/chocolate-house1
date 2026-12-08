@@ -70,13 +70,18 @@ export const ReceiptModal: React.FC = () => {
 
   const handleCopySummary = () => {
     const itemsText = order.items
-      .map(
-        (item) =>
-          `• ${item.quantity}x ${isArabic ? item.product_name_ar : item.product_name_en} - ${item.total_price} EGP` +
-          (item.selected_addons && item.selected_addons.length > 0
-            ? ` (${item.selected_addons.map((a) => (isArabic ? a.name_ar : a.name_en)).join(', ')})`
-            : '')
-      )
+      .map((item) => {
+        const filteredAddons = (item.selected_addons || []).filter(
+          (a) => !(item.variant_label && a.category === 'size')
+        );
+        const parts: string[] = [];
+        if (item.variant_label) parts.push(item.variant_label);
+        if (filteredAddons.length > 0) {
+          parts.push(...filteredAddons.map((a) => (isArabic ? a.name_ar : a.name_en)));
+        }
+        const suffix = parts.length > 0 ? ` (${parts.join(', ')})` : '';
+        return `• ${item.quantity}x ${isArabic ? item.product_name_ar : item.product_name_en}${suffix} - ${item.total_price} EGP`;
+      })
       .join('\n');
 
     const summary = `🧾 *Chocolate House - شوكلت هاوس*
@@ -176,23 +181,29 @@ ${itemsText}
           <span>{isArabic ? 'الإجمالي' : 'Total'}</span>
         </div>
         <div className="space-y-1.5 pt-1.5">
-          {order.items.map((item, idx) => (
-            <div key={idx} className="text-[10px]">
-              <div className="flex justify-between items-start">
-                <span className="font-semibold leading-tight flex-1">
-                  {item.quantity}x {isArabic ? item.product_name_ar : item.product_name_en}
-                </span>
-                <span className="font-mono font-bold shrink-0 ml-2">
-                  {item.total_price} EGP
-                </span>
-              </div>
-              {item.selected_addons && item.selected_addons.length > 0 && (
-                <div className="text-[9px] text-gray-600 pl-3">
-                  {item.selected_addons.map((a) => `+${isArabic ? a.name_ar : a.name_en}`).join(', ')}
+          {order.items.map((item, idx) => {
+            const extraAddons = (item.selected_addons || []).filter(
+              (a) => !(item.variant_label && a.category === 'size')
+            );
+            return (
+              <div key={idx} className="text-[10px]">
+                <div className="flex justify-between items-start">
+                  <span className="font-semibold leading-tight flex-1">
+                    {item.quantity}x {isArabic ? item.product_name_ar : item.product_name_en}
+                    {item.variant_label ? ` (${item.variant_label})` : ''}
+                  </span>
+                  <span className="font-mono font-bold shrink-0 ml-2">
+                    {item.total_price} EGP
+                  </span>
                 </div>
-              )}
-            </div>
-          ))}
+                {extraAddons.length > 0 && (
+                  <div className="text-[9px] text-gray-600 pl-3">
+                    {extraAddons.map((a) => `+${isArabic ? a.name_ar : a.name_en}`).join(', ')}
+                  </div>
+                )}
+              </div>
+            );
+          })}
         </div>
       </div>
 
@@ -202,10 +213,10 @@ ${itemsText}
           <span>{isArabic ? 'المجموع الفرعي:' : 'Subtotal:'}</span>
           <span className="font-mono">{order.subtotal} EGP</span>
         </div>
-        {order.delivery_fee > 0 && (
+        {(order.delivery_fee > 0 || order.order_type === 'delivery') && (
           <div className="flex justify-between">
             <span>{isArabic ? 'رسوم التوصيل:' : 'Delivery Fee:'}</span>
-            <span className="font-mono">{order.delivery_fee} EGP</span>
+            <span className="font-mono">{order.delivery_fee || 0} EGP</span>
           </div>
         )}
         {order.discount_total > 0 && (

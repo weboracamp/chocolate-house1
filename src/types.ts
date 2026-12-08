@@ -30,6 +30,18 @@ export type CategoryType =
   | 'Fadge'
   | 'Hot coffee';
 
+export type VariantPriceMode = 'delta' | 'absolute';
+
+export interface ProductVariantOption {
+  id: string;
+  label_ar: string;
+  label_en?: string;
+  price_mode: VariantPriceMode;
+  price_delta?: number;
+  price?: number;
+  sort_order: number;
+}
+
 export interface Product {
   id: string;
   name_en: string;
@@ -44,6 +56,9 @@ export interface Product {
   is_best_seller?: boolean;
   is_new?: boolean;
   calories?: number;
+  has_variants?: boolean;
+  variant_options?: ProductVariantOption[];
+  // Legacy size fields preserved for backward compatibility
   has_multiple_sizes?: boolean;
   has_sizes?: boolean;
   price_small?: number;
@@ -76,6 +91,7 @@ export interface SelectedAddon {
 export interface CashierStaff {
   id: string;
   name: string;
+  is_active?: boolean;
   created_at: string;
 }
 
@@ -87,6 +103,8 @@ export interface OrderItem {
   unit_price: number;
   total_price: number;
   image?: string;
+  variant_id?: string;
+  variant_label?: string;
   selected_size?: 'small' | 'large';
   selected_addons?: SelectedAddon[];
   addon_total?: number;
@@ -125,6 +143,8 @@ export interface Expense {
   amount: number;
   notes?: string;
   cashier_name: string;
+  staff_name?: string;
+  is_archived?: boolean;
   created_at: string;
   shift_id?: string;
 }
