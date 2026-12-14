@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useRef } from 'react';
 import { Product, ProductVariantOption, SelectedAddon } from '../types';
 import { useStore } from '../context/StoreContext';
 import { Plus, Minus, Check, Flame, Sparkles, AlertCircle, SlidersHorizontal } from 'lucide-react';
@@ -10,6 +10,7 @@ import {
   getVariantLabel,
   getProductBasePrice,
 } from '../utils/productVariants';
+import { roundMoney } from '../utils/appHelpers';
 
 interface ProductCardProps {
   product: Product;
@@ -21,6 +22,15 @@ export const ProductCard: React.FC<ProductCardProps> = ({ product, onCustomize }
   const [quantity, setQuantity] = useState(1);
   const [justAdded, setJustAdded] = useState(false);
   const [isCustomizeOpen, setIsCustomizeOpen] = useState(false);
+  const addedTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (addedTimerRef.current !== null) {
+        window.clearTimeout(addedTimerRef.current);
+      }
+    };
+  }, []);
 
   const variants = useMemo(() => getProductVariants(product), [product]);
   const hasVariants = variants.length > 0;
@@ -36,16 +46,17 @@ export const ProductCard: React.FC<ProductCardProps> = ({ product, onCustomize }
     ? variants.find((v) => v.id === selectedVariantId) || variants[0]
     : null;
 
-  const isSoldOut = product.stock <= 0;
-  const isLowStock = product.stock > 0 && product.stock <= 5;
+  const safeStock = Math.max(0, Number(product.stock) || 0);
+  const isSoldOut = safeStock <= 0;
+  const isLowStock = safeStock > 0 && safeStock <= 5;
   const hasDiscount = !hasVariants && Boolean(product.discount_price && product.discount_price < product.price);
 
-  const currentPrice = activeVariant
-    ? resolveVariantPrice(product, activeVariant)
-    : getProductBasePrice(product);
+  const currentPrice = roundMoney(
+    activeVariant ? resolveVariantPrice(product, activeVariant) : getProductBasePrice(product)
+  );
 
-  const originalPrice = product.price;
-  const discountPercent = hasDiscount
+  const originalPrice = roundMoney(product.price);
+  const discountPercent = hasDiscount && originalPrice > 0
     ? Math.round(((originalPrice - (product.discount_price || 0)) / originalPrice) * 100)
     : 0;
 
@@ -69,7 +80,10 @@ export const ProductCard: React.FC<ProductCardProps> = ({ product, onCustomize }
     const success = addToCart(prod, qty, addons, effectiveChoice);
     if (success) {
       setJustAdded(true);
-      setTimeout(() => setJustAdded(false), 1200);
+      if (addedTimerRef.current !== null) {
+        window.clearTimeout(addedTimerRef.current);
+      }
+      addedTimerRef.current = window.setTimeout(() => setJustAdded(false), 1200);
       setQuantity(1);
     }
   };
@@ -129,7 +143,7 @@ export const ProductCard: React.FC<ProductCardProps> = ({ product, onCustomize }
             ) : isLowStock ? (
               <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-[#DD6B20] text-white shadow-xs">
                 <span>
-                  {product.stock} {t.stockCount}
+                  {safeStock} {t.stockCount}
                 </span>
               </span>
             ) : null}
@@ -142,7 +156,7 @@ export const ProductCard: React.FC<ProductCardProps> = ({ product, onCustomize }
             {t.categories[product.category] || product.category}
           </span>
           <span className="text-[10px] font-medium opacity-80">
-            {product.stock} {t.stockCount}
+            {safeStock} {t.stockCount}
           </span>
         </div>
       </div>
@@ -229,8 +243,9 @@ export const ProductCard: React.FC<ProductCardProps> = ({ product, onCustomize }
                   {quantity}
                 </span>
                 <button
-                  onClick={() => setQuantity((q) => Math.min(product.stock, q + 1))}
-                  className="px-2 py-1 text-xs font-bold text-[#2B140E] hover:bg-[#D4AF37]/20 transition-colors"
+                  onClick={() => setQuantity((q) => Math.min(Math.max(1, safeStock), q + 1))}
+                  disabled={quantity >= safeStock}
+                  className="px-2 py-1 text-xs font-bold text-[#2B140E] hover:bg-[#D4AF37]/20 transition-colors disabled:opacity-40"
                   aria-label="Increase quantity"
                 >
                   <Plus className="w-3 h-3" />

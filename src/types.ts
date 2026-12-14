@@ -133,6 +133,7 @@ export interface Order {
   created_at: string;
   shift_id?: string;
   is_archived?: boolean;
+  is_monthly_archived?: boolean;
   stock_restored?: boolean;
 }
 

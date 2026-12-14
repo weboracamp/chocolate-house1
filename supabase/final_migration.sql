@@ -55,6 +55,7 @@ ALTER TABLE public.orders
   ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'pending',
   ADD COLUMN IF NOT EXISTS shift_id TEXT,
   ADD COLUMN IF NOT EXISTS is_archived BOOLEAN NOT NULL DEFAULT FALSE,
+  ADD COLUMN IF NOT EXISTS is_monthly_archived BOOLEAN NOT NULL DEFAULT FALSE,
   ADD COLUMN IF NOT EXISTS stock_restored BOOLEAN NOT NULL DEFAULT FALSE,
   ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT timezone('utc'::text, now());
 
@@ -119,6 +120,7 @@ CREATE INDEX IF NOT EXISTS idx_expenses_is_archived ON public.expenses (is_archi
 CREATE INDEX IF NOT EXISTS idx_orders_created_at ON public.orders (created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_orders_staff_name ON public.orders (staff_name);
 CREATE INDEX IF NOT EXISTS idx_orders_is_archived ON public.orders (is_archived);
+CREATE INDEX IF NOT EXISTS idx_orders_is_monthly_archived ON public.orders (is_monthly_archived);
 CREATE INDEX IF NOT EXISTS idx_order_items_order_id ON public.order_items (order_id);
 CREATE INDEX IF NOT EXISTS idx_products_has_variants ON public.products (has_variants);
 

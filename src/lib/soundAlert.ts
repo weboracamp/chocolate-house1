@@ -4,12 +4,14 @@
  */
 
 const STORAGE_KEY = 'chocolate_house_sound_enabled';
+let sharedAudioCtx: AudioContext | null = null;
 
 export function isSoundEnabled(): boolean {
   try {
     const saved = localStorage.getItem(STORAGE_KEY);
     return saved === null ? true : saved === 'true';
-  } catch {
+  } catch (err) {
+    console.warn('[SoundAlert] Failed reading sound preference:', err);
     return true;
   }
 }
@@ -17,8 +19,8 @@ export function isSoundEnabled(): boolean {
 export function setSoundEnabled(enabled: boolean): void {
   try {
     localStorage.setItem(STORAGE_KEY, String(enabled));
-  } catch {
-    // ignore
+  } catch (err) {
+    console.warn('[SoundAlert] Failed saving sound preference:', err);
   }
 }
 
@@ -26,12 +28,17 @@ export function playNewOrderSound(): void {
   if (!isSoundEnabled()) return;
 
   try {
-    const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+    const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
     if (!AudioCtx) return;
 
-    const ctx = new AudioCtx();
+    if (!sharedAudioCtx || sharedAudioCtx.state === 'closed') {
+      sharedAudioCtx = new AudioCtx();
+    }
+    const ctx = sharedAudioCtx;
     if (ctx.state === 'suspended') {
-      ctx.resume().catch(() => {});
+      ctx.resume().catch((err) => {
+        console.warn('[SoundAlert] AudioContext resume blocked:', err);
+      });
     }
 
     const now = ctx.currentTime;

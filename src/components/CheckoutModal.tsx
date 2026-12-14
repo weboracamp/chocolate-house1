@@ -1,6 +1,7 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { useStore } from '../context/StoreContext';
 import { OrderType, PaymentMethod } from '../types';
+import { MAX_MONEY_AMOUNT, parseValidAmount, roundMoney } from '../utils/appHelpers';
 import {
   X,
   Store,
@@ -44,11 +45,30 @@ export const CheckoutModal: React.FC = () => {
   // Digital Payment Required Fields
   const [transferFromPhone, setTransferFromPhone] = useState('');
   const [amountTransferred, setAmountTransferred] = useState<string>(cartTotal.toString());
+  const [hasEditedAmount, setHasEditedAmount] = useState(false);
   const [copiedInstaPay, setCopiedInstaPay] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
 
   // Errors state
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [isSubmitting, setIsSubmitting] = useState(false);
+
+  const deliveryFee = orderType === 'delivery' ? 15 : 0;
+  const finalTotal = roundMoney(cartTotal + deliveryFee);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (isCheckoutOpen && !hasEditedAmount) {
+      setAmountTransferred(String(finalTotal));
+    }
+  }, [isCheckoutOpen, finalTotal, hasEditedAmount]);
 
   if (!isCheckoutOpen) return null;
 
@@ -60,10 +80,17 @@ export const CheckoutModal: React.FC = () => {
     }
   };
 
-  const copyToClipboard = (text: string) => {
-    navigator.clipboard.writeText(text);
-    setCopiedInstaPay(true);
-    setTimeout(() => setCopiedInstaPay(false), 2000);
+  const copyToClipboard = async (text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedInstaPay(true);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => setCopiedInstaPay(false), 2000);
+    } catch (err) {
+      console.warn('[CheckoutModal] Failed copying to clipboard:', err);
+    }
   };
 
   const validateForm = (): boolean => {
@@ -73,7 +100,7 @@ export const CheckoutModal: React.FC = () => {
       errs.customerName = language === 'ar' ? 'يرجى إدخال اسم العميل' : 'Please enter customer name';
     }
 
-    if (!customerPhone.trim() || customerPhone.length < 9) {
+    if (!customerPhone.trim() || customerPhone.trim().length < 9) {
       errs.customerPhone = language === 'ar' ? 'يرجى إدخال رقم هاتف صحيح' : 'Please enter a valid phone number';
     }
 
@@ -90,15 +117,16 @@ export const CheckoutModal: React.FC = () => {
 
     // STRICT CHECK FOR DIGITAL PAYMENT: transferFrom and amountTransferred are required
     if (paymentMethod === 'instapay_wallet') {
-      if (!transferFromPhone.trim() || transferFromPhone.length < 8) {
+      if (!transferFromPhone.trim() || transferFromPhone.trim().length < 8) {
         errs.transferFromPhone = language === 'ar'
           ? 'يرجى إدخال رقم الهاتف المحول منه (المحفظة / إنستاباي)'
           : 'Please enter sender phone number';
       }
-      if (!amountTransferred || parseFloat(amountTransferred) <= 0) {
+      const parsedAmount = parseValidAmount(amountTransferred, { min: 1, max: MAX_MONEY_AMOUNT });
+      if (!parsedAmount.ok) {
         errs.amountTransferred = language === 'ar'
-          ? 'يرجى إدخال المبلغ المحول'
-          : 'Please enter transferred amount';
+          ? `يرجى إدخال مبلغ محول صالح (1 - ${MAX_MONEY_AMOUNT} ج.م)`
+          : `Please enter a valid transferred amount (1 - ${MAX_MONEY_AMOUNT})`;
       }
     }
 
@@ -112,8 +140,7 @@ export const CheckoutModal: React.FC = () => {
 
     setIsSubmitting(true);
 
-    const deliveryFee = orderType === 'delivery' ? 15 : 0;
-    const finalTotal = cartTotal + deliveryFee;
+    const parsedTransfer = parseValidAmount(amountTransferred, { min: 1, max: MAX_MONEY_AMOUNT });
 
     const orderData = {
       order_type: orderType,
@@ -126,24 +153,26 @@ export const CheckoutModal: React.FC = () => {
       payment_method: paymentMethod,
       transfer_from_phone: paymentMethod === 'instapay_wallet' ? transferFromPhone.trim() : undefined,
       amount_transferred:
-        paymentMethod === 'instapay_wallet' ? parseFloat(amountTransferred) || finalTotal : undefined,
+        paymentMethod === 'instapay_wallet'
+          ? (parsedTransfer.ok ? parsedTransfer.value : finalTotal)
+          : undefined,
       items: cart.map((i) => ({
         product_id: i.product_id,
         product_name_en: i.product_name_en,
         product_name_ar: i.product_name_ar,
         quantity: i.quantity,
-        unit_price: i.unit_price,
-        total_price: i.total_price,
+        unit_price: roundMoney(i.unit_price),
+        total_price: roundMoney(i.total_price),
         image: i.image,
         variant_id: i.variant_id,
         variant_label: i.variant_label,
         selected_size: i.selected_size,
         selected_addons: i.selected_addons || [],
-        addon_total: i.addon_total || 0,
+        addon_total: roundMoney(i.addon_total || 0),
       })),
-      subtotal: cartTotal,
-      delivery_fee: deliveryFee,
-      discount_total: cartDiscount,
+      subtotal: roundMoney(cartTotal),
+      delivery_fee: roundMoney(deliveryFee),
+      discount_total: roundMoney(cartDiscount),
       total: finalTotal,
     };
 
@@ -151,12 +180,11 @@ export const CheckoutModal: React.FC = () => {
     setIsSubmitting(false);
 
     if (newOrder) {
+      setHasEditedAmount(false);
+      setOrderNotes('');
       setIsCheckoutOpen(false);
     }
   };
-
-  const deliveryFee = orderType === 'delivery' ? 15 : 0;
-  const finalTotal = cartTotal + deliveryFee;
 
   return (
     <div className="fixed inset-0 z-50 overflow-y-auto bg-black/70 backdrop-blur-xs flex items-center justify-center p-2.5 sm:p-4">
@@ -535,8 +563,13 @@ export const CheckoutModal: React.FC = () => {
                       type="number"
                       required
                       min="1"
+                      max={MAX_MONEY_AMOUNT}
+                      step="any"
                       value={amountTransferred}
-                      onChange={(e) => setAmountTransferred(e.target.value)}
+                      onChange={(e) => {
+                        setHasEditedAmount(true);
+                        setAmountTransferred(e.target.value);
+                      }}
                       placeholder={t.amountTransferredPlaceholder}
                       className="w-full px-3 py-2 rounded-lg bg-[#1A0A06] border border-[#D4AF37]/50 text-white text-xs font-mono focus:outline-hidden focus:border-[#D4AF37]"
                     />

@@ -10,6 +10,7 @@ import {
   getVariantLabel,
   getProductBasePrice,
 } from '../utils/productVariants';
+import { roundMoney } from '../utils/appHelpers';
 
 interface ProductCustomizeModalProps {
   product: Product | null;
@@ -104,13 +105,16 @@ export const ProductCustomizeModal: React.FC<ProductCustomizeModalProps> = ({
 
   if (!isOpen || !product) return null;
 
+  const safeStock = Math.max(0, Number(product.stock) || 0);
+  const isOutOfStock = safeStock <= 0;
+
   const activeVariant = hasVariants
     ? variants.find((v) => v.id === selectedVariantId) || variants[0]
     : null;
 
-  const basePrice = activeVariant
-    ? resolveVariantPrice(product, activeVariant)
-    : getProductBasePrice(product);
+  const basePrice = roundMoney(
+    activeVariant ? resolveVariantPrice(product, activeVariant) : getProductBasePrice(product)
+  );
 
   const toggleAddon = (id: string) => {
     setSelectedAddonIds((prev) =>
@@ -119,13 +123,15 @@ export const ProductCustomizeModal: React.FC<ProductCustomizeModalProps> = ({
   };
 
   const allAddons = [...FLAVOR_OPTIONS, ...TOPPING_OPTIONS];
-  const addonCostPerItem = selectedAddonIds.reduce((sum, id) => {
-    const opt = allAddons.find((o) => o.id === id);
-    return sum + (opt ? opt.price : 0);
-  }, 0);
+  const addonCostPerItem = roundMoney(
+    selectedAddonIds.reduce((sum, id) => {
+      const opt = allAddons.find((o) => o.id === id);
+      return sum + (opt ? opt.price : 0);
+    }, 0)
+  );
 
-  const unitFinalPrice = basePrice + addonCostPerItem;
-  const totalCost = unitFinalPrice * quantity;
+  const unitFinalPrice = roundMoney(basePrice + addonCostPerItem);
+  const totalCost = roundMoney(unitFinalPrice * quantity);
 
   const getSelectedAddonsList = (): SelectedAddon[] => {
     const list: SelectedAddon[] = [];
@@ -166,6 +172,8 @@ export const ProductCustomizeModal: React.FC<ProductCustomizeModalProps> = ({
   };
 
   const handleConfirm = () => {
+    if (isOutOfStock) return;
+    const clampedQty = Math.min(safeStock, Math.max(1, quantity));
     const addons = getSelectedAddonsList();
     const legacySize: SizeKey | undefined = activeVariant
       ? activeVariant.id === 'legacy-large'
@@ -175,7 +183,7 @@ export const ProductCustomizeModal: React.FC<ProductCustomizeModalProps> = ({
         : undefined
       : undefined;
 
-    onConfirm(product, quantity, addons, legacySize, activeVariant ?? undefined);
+    onConfirm(product, clampedQty, addons, legacySize, activeVariant ?? undefined);
     onClose();
   };
 
@@ -438,8 +446,9 @@ export const ProductCustomizeModal: React.FC<ProductCustomizeModalProps> = ({
                 <button
                   type="button"
                   id="customize-qty-plus"
-                  onClick={() => setQuantity((q) => Math.min(product.stock || 99, q + 1))}
-                  className="p-2 hover:bg-[#D4AF37]/20 text-[#2B140E] transition-colors"
+                  disabled={isOutOfStock || quantity >= safeStock}
+                  onClick={() => setQuantity((q) => Math.min(safeStock, q + 1))}
+                  className="p-2 hover:bg-[#D4AF37]/20 text-[#2B140E] transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
                   aria-label="Increase quantity"
                 >
                   <Plus className="w-3.5 h-3.5" />
@@ -451,17 +460,24 @@ export const ProductCustomizeModal: React.FC<ProductCustomizeModalProps> = ({
           <button
             type="button"
             id="confirm-customize-add-btn"
+            disabled={isOutOfStock}
             onClick={handleConfirm}
-            className="w-full py-3.5 px-5 rounded-2xl font-extrabold text-sm sm:text-base flex items-center justify-between shadow-xl transition-all duration-200 active:scale-98 cursor-pointer"
+            className="w-full py-3.5 px-5 rounded-2xl font-extrabold text-sm sm:text-base flex items-center justify-between shadow-xl transition-all duration-200 active:scale-98 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
             style={{
-              background: 'linear-gradient(135deg, #D4AF37 0%, #B8911F 100%)',
+              background: isOutOfStock
+                ? '#CBD5E1'
+                : 'linear-gradient(135deg, #D4AF37 0%, #B8911F 100%)',
               color: '#1A0A06',
-              boxShadow: '0 4px 18px rgba(212, 175, 55, 0.4)',
+              boxShadow: isOutOfStock ? 'none' : '0 4px 18px rgba(212, 175, 55, 0.4)',
             }}
           >
             <div className="flex items-center gap-2">
               <CheckCircle2 className="w-5 h-5" />
-              <span>{confirmButtonText || (language === 'ar' ? 'تأكيد وإضافة للصينية' : 'Confirm & Add to Tray')}</span>
+              <span>
+                {isOutOfStock
+                  ? t.soldOut
+                  : confirmButtonText || (language === 'ar' ? 'تأكيد وإضافة للصينية' : 'Confirm & Add to Tray')}
+              </span>
             </div>
             <div className="flex items-baseline gap-1 font-mono font-black text-base sm:text-lg">
               <span>{totalCost}</span>

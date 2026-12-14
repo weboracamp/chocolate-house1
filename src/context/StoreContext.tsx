@@ -36,12 +36,24 @@ import {
 } from '../utils/productVariants';
 import {
   cachedSupabaseQuery,
-  cachedSupabaseMutations,
   invalidateCache,
-  invalidateAllCache,
-  CACHE_TTL_CONFIG,
 } from '../lib/supabaseCache';
-import { playNewOrderSound, isSoundEnabled, setSoundEnabled } from '../lib/soundAlert';
+import { playNewOrderSound } from '../lib/soundAlert';
+import {
+  roundMoney,
+  parseValidAmount,
+  MAX_MONEY_AMOUNT,
+  MAX_SHIFT_CASH_AMOUNT,
+  isSameCairoDay,
+  isSameCairoMonth,
+  getCairoDayBoundsIso,
+  getCairoMonthBoundsIso,
+  getCairoPeriodBoundsIso,
+  getCairoDateKey,
+  generateUuid,
+  generateOrderNumber,
+  sanitizeExcelCell,
+} from '../utils/appHelpers';
 import confetti from 'canvas-confetti';
 import * as XLSX from 'xlsx';
 
@@ -130,6 +142,16 @@ interface StoreContextType {
   refetchShiftReports: (forceRefresh?: boolean) => Promise<void>;
   exportAndResetShiftReports: () => Promise<{ totalShifts: number; totalSales: number }>;
   
+  // View-scoped paginated data loaders
+  loadCashierShiftData: () => Promise<void>;
+  loadOwnerPeriodData: (period: 'daily' | 'monthly' | 'yearly') => Promise<void>;
+  getMonthlyExportPreview: () => Promise<{
+    totalOrders: number;
+    totalRevenue: number;
+    totalExpensesCount: number;
+    totalExpensesAmount: number;
+  }>;
+
   // Monthly Export & Reset (Owner)
   exportAndResetMonthlyData: () => Promise<{
     bestSeller: Product | null;
@@ -185,12 +207,20 @@ const REALTIME_TABLES = [
   'cashier_staff',
 ] as const;
 
+function chunkArray<T>(items: T[], chunkSize = 150): T[][] {
+  const result: T[][] = [];
+  for (let i = 0; i < items.length; i += chunkSize) {
+    result.push(items.slice(i, i + chunkSize));
+  }
+  return result;
+}
+
 function normalizeExpenseRow(row: any): Expense {
   return {
-    id: row.id,
+    id: String(row.id),
     title: row.title || '',
     category: row.category || 'supplies',
-    amount: Number(row.amount) || 0,
+    amount: roundMoney(row.amount),
     notes: row.notes || undefined,
     cashier_name: row.cashier_name || 'Cashier',
     staff_name: row.staff_name || undefined,
@@ -214,15 +244,15 @@ function normalizeProductRow(row: any): Product {
       : undefined;
 
   return {
-    id: row.id,
+    id: String(row.id),
     name_en: row.name_en,
     name_ar: row.name_ar,
     description_en: row.description_en || '',
     description_ar: row.description_ar || '',
-    price: Number(row.price),
-    discount_price: row.discount_price != null ? Number(row.discount_price) : undefined,
+    price: roundMoney(row.price),
+    discount_price: row.discount_price != null ? roundMoney(row.discount_price) : undefined,
     category: row.category,
-    stock: Number(row.stock),
+    stock: Math.max(0, Number(row.stock) || 0),
     image: row.image,
     is_best_seller: Boolean(row.is_best_seller),
     is_new: Boolean(row.is_new),
@@ -230,8 +260,8 @@ function normalizeProductRow(row: any): Product {
     variant_options: variantOptions,
     has_multiple_sizes: hasMultiple,
     has_sizes: hasMultiple,
-    price_small: row.price_small != null ? Number(row.price_small) : undefined,
-    price_large: row.price_large != null ? Number(row.price_large) : undefined,
+    price_small: row.price_small != null ? roundMoney(row.price_small) : undefined,
+    price_large: row.price_large != null ? roundMoney(row.price_large) : undefined,
     size_label_small: row.size_label_small || (hasMultiple ? (isPieces ? '12 Pieces' : 'Small') : undefined),
     size_label_large: row.size_label_large || (hasMultiple ? (isPieces ? '26 Pieces' : 'Large') : undefined),
     size_type: sizeType || (hasMultiple ? (isPieces ? 'pieces' : 'standard') : undefined),
@@ -241,62 +271,333 @@ function normalizeProductRow(row: any): Product {
   };
 }
 
-function assembleOrders(ordersData: any[], itemsData: any[] | null): Order[] {
-  return ordersData.map((ord: any) => {
-    const items = (itemsData || [])
-      .filter((item: any) => item.order_id === ord.id)
-      .map((item: any) => {
-        let parsedAddons: SelectedAddon[] = [];
-        if (Array.isArray(item.selected_addons)) {
-          parsedAddons = item.selected_addons;
-        } else if (typeof item.selected_addons === 'string') {
-          try {
-            parsedAddons = JSON.parse(item.selected_addons);
-          } catch {
-            parsedAddons = [];
-          }
-        }
-        return {
-          product_id: item.product_id || '',
-          product_name_en: item.product_name_en,
-          product_name_ar: item.product_name_ar,
-          quantity: item.quantity,
-          unit_price: Number(item.unit_price),
-          total_price: Number(item.total_price),
-          image: item.image,
-          variant_id: item.variant_id || undefined,
-          variant_label: item.variant_label || undefined,
-          selected_addons: parsedAddons,
-          addon_total: Number(item.addon_total) || 0,
-        };
-      });
+function normalizeOrderItemRow(item: any): OrderItem & { id?: string; order_id?: string } {
+  let parsedAddons: SelectedAddon[] = [];
+  if (Array.isArray(item.selected_addons)) {
+    parsedAddons = item.selected_addons;
+  } else if (typeof item.selected_addons === 'string' && item.selected_addons.trim()) {
+    try {
+      const parsed = JSON.parse(item.selected_addons);
+      if (Array.isArray(parsed)) parsedAddons = parsed;
+    } catch (err) {
+      console.warn('[StoreContext] Failed parsing selected_addons JSON:', err);
+      parsedAddons = [];
+    }
+  }
+  return {
+    id: item.id ? String(item.id) : undefined,
+    order_id: item.order_id ? String(item.order_id) : undefined,
+    product_id: item.product_id || '',
+    product_name_en: item.product_name_en || '',
+    product_name_ar: item.product_name_ar || '',
+    quantity: Math.max(1, Number(item.quantity) || 1),
+    unit_price: roundMoney(item.unit_price),
+    total_price: roundMoney(item.total_price),
+    image: item.image || undefined,
+    variant_id: item.variant_id || undefined,
+    variant_label: item.variant_label || undefined,
+    selected_size: item.selected_size || undefined,
+    selected_addons: parsedAddons,
+    addon_total: roundMoney(item.addon_total),
+  };
+}
 
-    return {
-      id: ord.id,
-      order_number: ord.order_number,
-      order_type: ord.order_type,
-      customer_name: ord.customer_name,
-      customer_phone: ord.customer_phone,
-      staff_name: ord.staff_name || undefined,
-      table_number: ord.table_number || undefined,
-      delivery_address: ord.delivery_address || undefined,
-      pickup_time: ord.pickup_time || undefined,
-      notes: ord.notes || undefined,
-      payment_method: ord.payment_method,
-      transfer_from_phone: ord.transfer_from_phone || undefined,
-      amount_transferred: ord.amount_transferred ? Number(ord.amount_transferred) : undefined,
-      items,
-      subtotal: Number(ord.subtotal),
-      delivery_fee: Number(ord.delivery_fee || 0),
-      discount_total: Number(ord.discount_total || 0),
-      total: Number(ord.total),
-      status: ord.status,
-      created_at: ord.created_at,
-      shift_id: ord.shift_id || undefined,
-      is_archived: Boolean(ord.is_archived),
-      stock_restored: ord.stock_restored != null ? Boolean(ord.stock_restored) : ord.status === 'cancelled',
-    };
+function normalizeOrderRow(ord: any, items: OrderItem[] = []): Order {
+  return {
+    id: String(ord.id),
+    order_number: ord.order_number,
+    order_type: ord.order_type,
+    customer_name: ord.customer_name,
+    customer_phone: ord.customer_phone,
+    staff_name: ord.staff_name || undefined,
+    table_number: ord.table_number || undefined,
+    delivery_address: ord.delivery_address || undefined,
+    pickup_time: ord.pickup_time || undefined,
+    notes: ord.notes || undefined,
+    payment_method: ord.payment_method,
+    transfer_from_phone: ord.transfer_from_phone || undefined,
+    amount_transferred:
+      ord.amount_transferred != null && Number.isFinite(Number(ord.amount_transferred))
+        ? roundMoney(ord.amount_transferred)
+        : undefined,
+    items,
+    subtotal: roundMoney(ord.subtotal),
+    delivery_fee: roundMoney(ord.delivery_fee),
+    discount_total: roundMoney(ord.discount_total),
+    total: roundMoney(ord.total),
+    status: ord.status,
+    created_at: ord.created_at,
+    shift_id: ord.shift_id || undefined,
+    is_archived: Boolean(ord.is_archived),
+    is_monthly_archived: Boolean(ord.is_monthly_archived),
+    stock_restored: ord.stock_restored != null ? Boolean(ord.stock_restored) : ord.status === 'cancelled',
+  };
+}
+
+function assembleOrders(ordersData: any[], itemsData: any[] | null): Order[] {
+  const itemsByOrder = new Map<string, OrderItem[]>();
+  for (const rawItem of itemsData || []) {
+    if (!rawItem?.order_id) continue;
+    const key = String(rawItem.order_id);
+    const list = itemsByOrder.get(key) || [];
+    list.push(normalizeOrderItemRow(rawItem));
+    itemsByOrder.set(key, list);
+  }
+  return ordersData.map((ord: any) => normalizeOrderRow(ord, itemsByOrder.get(String(ord.id)) || []));
+}
+
+const POSTGREST_PAGE_SIZE = 1000;
+
+async function fetchAllPaginatedRows<T = any>(
+  fetchPage: (from: number, to: number) => PromiseLike<{ data: T[] | null; error: any }>
+): Promise<{ data: T[] | null; error: any }> {
+  const allRows: T[] = [];
+  const seenIds = new Set<string>();
+  let from = 0;
+
+  while (true) {
+    const to = from + POSTGREST_PAGE_SIZE - 1;
+    const { data, error } = await fetchPage(from, to);
+    if (error) {
+      return { data: null, error };
+    }
+    const pageRows = Array.isArray(data) ? data : [];
+    for (const row of pageRows) {
+      const rowId = (row as any)?.id;
+      if (rowId != null) {
+        const key = String(rowId);
+        if (seenIds.has(key)) continue;
+        seenIds.add(key);
+      }
+      allRows.push(row);
+    }
+    if (pageRows.length < POSTGREST_PAGE_SIZE) {
+      break;
+    }
+    from += POSTGREST_PAGE_SIZE;
+  }
+
+  return { data: allRows, error: null };
+}
+
+function isMissingColumnError(err: any, columnName: string): boolean {
+  if (!err) return false;
+  const msg = String(err.message || '').toLowerCase();
+  const details = String(err.details || '').toLowerCase();
+  const col = columnName.toLowerCase();
+  return (
+    err.code === '42703' ||
+    err.code === 'PGRST204' ||
+    msg.includes(col) ||
+    details.includes(col)
+  );
+}
+
+async function fetchOrderItemsForOrderIds(
+  client: NonNullable<typeof supabase>,
+  orderIds: string[]
+): Promise<{ items: any[] | null; error: any }> {
+  if (orderIds.length === 0) return { items: [], error: null };
+  const chunks = chunkArray(orderIds, 100);
+  const allItems: any[] = [];
+  for (const chunk of chunks) {
+    const { data, error } = await fetchAllPaginatedRows<any>((from, to) =>
+      client
+        .from('order_items')
+        .select('*')
+        .in('order_id', chunk)
+        .order('id', { ascending: true })
+        .range(from, to)
+    );
+    if (error) {
+      return { items: null, error };
+    }
+    if (Array.isArray(data)) {
+      allItems.push(...data);
+    }
+  }
+  return { items: allItems, error: null };
+}
+
+async function fetchPaginatedActiveUnarchivedOrders(
+  client: NonNullable<typeof supabase>
+): Promise<{ data: Order[] | null; error: any }> {
+  let result = await fetchAllPaginatedRows<any>((from, to) =>
+    client
+      .from('orders')
+      .select('*')
+      .eq('is_archived', false)
+      .or('is_monthly_archived.eq.false,is_monthly_archived.is.null')
+      .order('created_at', { ascending: false })
+      .order('id', { ascending: false })
+      .range(from, to)
+  );
+
+  if (result.error && isMissingColumnError(result.error, 'is_monthly_archived')) {
+    result = await fetchAllPaginatedRows<any>((from, to) =>
+      client
+        .from('orders')
+        .select('*')
+        .eq('is_archived', false)
+        .order('created_at', { ascending: false })
+        .order('id', { ascending: false })
+        .range(from, to)
+    );
+  }
+
+  if (result.error || !result.data) {
+    return { data: null, error: result.error };
+  }
+
+  const orderIds = result.data.map((o: any) => String(o.id));
+  const { items: itemsData, error: itemsErr } = await fetchOrderItemsForOrderIds(client, orderIds);
+  if (itemsErr) {
+    return { data: null, error: itemsErr };
+  }
+
+  return { data: assembleOrders(result.data, itemsData), error: null };
+}
+
+async function fetchPaginatedOwnerPeriodOrders(
+  client: NonNullable<typeof supabase>,
+  period: 'daily' | 'monthly' | 'yearly'
+): Promise<{ data: Order[] | null; error: any }> {
+  const { startIso, endIso } = getCairoPeriodBoundsIso(period);
+
+  let result = await fetchAllPaginatedRows<any>((from, to) => {
+    let query = client
+      .from('orders')
+      .select('*')
+      .gte('created_at', startIso)
+      .lte('created_at', endIso)
+      .or('is_monthly_archived.eq.false,is_monthly_archived.is.null');
+    if (period === 'daily') {
+      query = query.eq('is_archived', false);
+    }
+    return query
+      .order('created_at', { ascending: false })
+      .order('id', { ascending: false })
+      .range(from, to);
   });
+
+  if (result.error && isMissingColumnError(result.error, 'is_monthly_archived')) {
+    result = await fetchAllPaginatedRows<any>((from, to) => {
+      let query = client
+        .from('orders')
+        .select('*')
+        .gte('created_at', startIso)
+        .lte('created_at', endIso);
+      if (period === 'daily') {
+        query = query.eq('is_archived', false);
+      }
+      return query
+        .order('created_at', { ascending: false })
+        .order('id', { ascending: false })
+        .range(from, to);
+    });
+  }
+
+  if (result.error || !result.data) {
+    return { data: null, error: result.error };
+  }
+
+  const orderIds = result.data.map((o: any) => String(o.id));
+  const { items: itemsData, error: itemsErr } = await fetchOrderItemsForOrderIds(client, orderIds);
+  if (itemsErr) {
+    return { data: null, error: itemsErr };
+  }
+
+  return { data: assembleOrders(result.data, itemsData), error: null };
+}
+
+async function fetchPaginatedMonthlyExportOrders(
+  client: NonNullable<typeof supabase>,
+  startIso: string,
+  endIso: string
+): Promise<{ data: any[] | null; error: any }> {
+  let result = await fetchAllPaginatedRows<any>((from, to) =>
+    client
+      .from('orders')
+      .select('*')
+      .gte('created_at', startIso)
+      .lte('created_at', endIso)
+      .or('is_monthly_archived.eq.false,is_monthly_archived.is.null')
+      .order('created_at', { ascending: false })
+      .order('id', { ascending: false })
+      .range(from, to)
+  );
+
+  if (result.error && isMissingColumnError(result.error, 'is_monthly_archived')) {
+    result = await fetchAllPaginatedRows<any>((from, to) =>
+      client
+        .from('orders')
+        .select('*')
+        .gte('created_at', startIso)
+        .lte('created_at', endIso)
+        .order('created_at', { ascending: false })
+        .order('id', { ascending: false })
+        .range(from, to)
+    );
+    if (!result.error && Array.isArray(result.data)) {
+      result.data = result.data.filter((o: any) => !o.is_monthly_archived);
+    }
+  }
+
+  return result;
+}
+
+async function fetchPaginatedExpenses(
+  client: NonNullable<typeof supabase>,
+  options: { startIso?: string; endIso?: string; lteIso?: string } = {}
+): Promise<{ data: Expense[] | null; error: any }> {
+  const { data, error } = await fetchAllPaginatedRows<any>((from, to) => {
+    let query = client
+      .from('expenses')
+      .select('*')
+      .or('is_archived.eq.false,is_archived.is.null');
+    if (options.startIso) {
+      query = query.gte('created_at', options.startIso);
+    }
+    if (options.endIso) {
+      query = query.lte('created_at', options.endIso);
+    }
+    if (options.lteIso) {
+      query = query.lte('created_at', options.lteIso);
+    }
+    return query
+      .order('created_at', { ascending: false })
+      .order('id', { ascending: false })
+      .range(from, to);
+  });
+
+  if (error || !data) {
+    return { data: null, error };
+  }
+  return { data: data.map(normalizeExpenseRow), error: null };
+}
+
+async function fetchPaginatedShiftReports(
+  client: NonNullable<typeof supabase>,
+  options: { startIso?: string; endIso?: string } = {}
+): Promise<{ data: ShiftReport[] | null; error: any }> {
+  const { data, error } = await fetchAllPaginatedRows<any>((from, to) => {
+    let query = client.from('shift_reports').select('*');
+    if (options.startIso) {
+      query = query.gte('created_at', options.startIso);
+    }
+    if (options.endIso) {
+      query = query.lte('created_at', options.endIso);
+    }
+    return query
+      .order('created_at', { ascending: false })
+      .order('id', { ascending: false })
+      .range(from, to);
+  });
+
+  if (error || !data) {
+    return { data: null, error };
+  }
+  return { data: data as ShiftReport[], error: null };
 }
 
 export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
@@ -431,6 +732,62 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     ];
   });
 
+  const activeViewRef = useRef<ActiveViewType>(activeView);
+  useEffect(() => {
+    activeViewRef.current = activeView;
+  }, [activeView]);
+
+  const ownerPeriodRef = useRef<'daily' | 'monthly' | 'yearly'>('monthly');
+
+  // Ref for in-flight order synchronization, buffered order_items, and sound deduplication
+  const pendingSyncOrderIdsRef = useRef<Set<string>>(new Set());
+  const pendingOrderItemsRef = useRef<Map<string, Array<OrderItem & { id?: string }>>>(new Map());
+  const soundPlayedOrderIdsRef = useRef<Set<string>>(new Set());
+  const hasCompletedInitialSubscriptionRef = useRef<boolean>(false);
+
+  const mergeFetchedOrders = useCallback((prevLocal: Order[], remoteOrders: Order[], fromCache: boolean): Order[] => {
+    const prevMap = new Map(prevLocal.map((o) => [o.id, o]));
+    const mergedMap = new Map<string, Order>();
+
+    // 1. Merge incoming remote orders by row id without dropping existing/buffered items
+    for (const ro of remoteOrders) {
+      const existing = prevMap.get(ro.id);
+      const buffered = pendingOrderItemsRef.current.get(ro.id) || [];
+      let mergedItems = ro.items;
+
+      if (mergedItems.length === 0 && existing && existing.items.length > 0) {
+        mergedItems = existing.items;
+      } else if (mergedItems.length === 0 && buffered.length > 0) {
+        mergedItems = buffered;
+      }
+      if (ro.items.length > 0) {
+        pendingOrderItemsRef.current.delete(ro.id);
+      }
+
+      mergedMap.set(ro.id, {
+        ...ro,
+        items: mergedItems,
+      });
+    }
+
+    // 2. Keep local orders that are still syncing, local-only, or present when reading from stale cache
+    for (const lo of prevLocal) {
+      if (!mergedMap.has(lo.id)) {
+        if (
+          fromCache ||
+          pendingSyncOrderIdsRef.current.has(lo.id) ||
+          lo.id.startsWith('ord-local-')
+        ) {
+          mergedMap.set(lo.id, lo);
+        }
+      }
+    }
+
+    return Array.from(mergedMap.values()).sort(
+      (a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
+    );
+  }, []);
+
   // Fetch initial records from Supabase via the Caching Layer (Reduces Supabase load)
   useEffect(() => {
     if (supabase) {
@@ -526,92 +883,86 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         }
 
         try {
-          // 3. Fetch orders and order_items through caching layer (TTL: 2 mins)
+          // 3. Fetch orders and scoped order_items with DB-level filtering & .range() pagination
+          const viewOnInit = activeViewRef.current;
+          const periodOnInit = ownerPeriodRef.current;
           const { data: remoteOrders, fromCache: ordersFromCache, error: ordError } = await cachedSupabaseQuery<Order[]>(
-            'orders',
+            viewOnInit === 'owner' ? `orders_owner_${periodOnInit}` : 'orders_cashier_active',
             async () => {
-              const { data: ordersData, error: ordersErr } = await supabase!
-                .from('orders')
-                .select('*')
-                .order('created_at', { ascending: false });
-
-              if (ordersErr || !ordersData) return { data: null, error: ordersErr };
-
-              // Fetch order items for these orders
-              const { data: itemsData } = await supabase!
-                .from('order_items')
-                .select('*');
-
-              return { data: assembleOrders(ordersData, itemsData), error: null };
+              if (viewOnInit === 'owner') {
+                return fetchPaginatedOwnerPeriodOrders(supabase!, periodOnInit);
+              }
+              return fetchPaginatedActiveUnarchivedOrders(supabase!);
             },
-            { table: 'orders' }
+            { table: 'orders', forceRefresh: true }
           );
 
           if (!ordError && Array.isArray(remoteOrders)) {
-            setOrders((prevLocal) => {
-              const remoteMap = new Map(remoteOrders.map((ro) => [ro.id, ro]));
-              if (!ordersFromCache) {
-                // When fresh from Supabase, Supabase is source of truth for synced orders
-                const unsyncedLocal = prevLocal.filter((lo) => lo.id.startsWith('ord-local-') && !remoteMap.has(lo.id));
-                return [...remoteOrders, ...unsyncedLocal];
-              }
-              const updated = prevLocal.map((lo) => remoteMap.get(lo.id) || lo);
-              const localIds = new Set(prevLocal.map((lo) => lo.id));
-              const missingFromLocal = remoteOrders.filter((ro) => !localIds.has(ro.id));
-              return [...missingFromLocal, ...updated];
-            });
+            // Mark initially loaded orders as already seen so boot doesn't play chimes
+            for (const ro of remoteOrders) {
+              soundPlayedOrderIdsRef.current.add(ro.id);
+            }
+            updateOrdersState(
+              (prevLocal) => mergeFetchedOrders(prevLocal, remoteOrders, ordersFromCache),
+              'fetchInitialData:orders'
+            );
             if (ordersFromCache) {
               console.info('[StoreContext] ⚡ Loaded orders from client-side cache');
             }
+          } else if (ordError) {
+            console.error('[StoreContext] Failed fetching initial orders:', ordError);
           }
         } catch (err) {
           console.warn('Error loading orders from Supabase via cache:', err);
         }
 
         try {
-          // 4. Fetch expenses through caching layer (TTL: 3 mins)
+          // 4. Fetch unarchived expenses with DB-level filtering & .range() pagination
+          const viewOnInit = activeViewRef.current;
+          const periodOnInit = ownerPeriodRef.current;
           const { data: remoteExpenses, fromCache: expensesFromCache, error: expErr } = await cachedSupabaseQuery<Expense[]>(
-            'expenses',
+            viewOnInit === 'owner' ? `expenses_owner_${periodOnInit}` : 'expenses_cashier_active',
             async () => {
-              const res = await supabase!
-                .from('expenses')
-                .select('*')
-                .order('created_at', { ascending: false });
-              return { data: (res.data || []).map(normalizeExpenseRow), error: res.error };
+              if (viewOnInit === 'owner') {
+                return fetchPaginatedExpenses(supabase!, getCairoPeriodBoundsIso(periodOnInit));
+              }
+              return fetchPaginatedExpenses(supabase!);
             },
-            { table: 'expenses' }
+            { table: 'expenses', forceRefresh: true }
           );
 
           if (!expErr && Array.isArray(remoteExpenses)) {
             setExpenses((prevLocal) => {
-              if (!expensesFromCache) {
-                const remoteMap = new Map(remoteExpenses.map((re) => [re.id, re]));
-                const unsyncedLocal = prevLocal.filter((le) => le.id.startsWith('exp-local-') && !remoteMap.has(le.id));
-                return [...remoteExpenses, ...unsyncedLocal];
+              const mergedMap = new Map<string, Expense>();
+              for (const re of remoteExpenses) mergedMap.set(re.id, re);
+              for (const le of prevLocal) {
+                if (!mergedMap.has(le.id) && (expensesFromCache || le.id.startsWith('exp-local-'))) {
+                  mergedMap.set(le.id, le);
+                }
               }
-              return remoteExpenses;
+              return Array.from(mergedMap.values()).sort(
+                (a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
+              );
             });
+          } else if (expErr) {
+            console.error('[StoreContext] Failed fetching initial expenses:', expErr);
           }
         } catch (err) {
           console.warn('Error loading expenses from Supabase via cache:', err);
         }
 
         try {
-          // 5. Fetch shift reports through caching layer (TTL: 3 mins)
+          // 5. Fetch shift reports with .range() pagination
           const { data: remoteShifts, error: shiftErr } = await cachedSupabaseQuery<ShiftReport[]>(
             'shift_reports',
-            async () => {
-              const res = await supabase!
-                .from('shift_reports')
-                .select('*')
-                .order('created_at', { ascending: false });
-              return { data: res.data as ShiftReport[], error: res.error };
-            },
-            { table: 'shift_reports' }
+            async () => fetchPaginatedShiftReports(supabase!),
+            { table: 'shift_reports', forceRefresh: true }
           );
 
           if (!shiftErr && Array.isArray(remoteShifts)) {
             setShiftReports(remoteShifts);
+          } else if (shiftErr) {
+            console.error('[StoreContext] Failed fetching initial shift_reports:', shiftErr);
           }
         } catch (err) {
           console.warn('Error loading shift_reports from Supabase via cache:', err);
@@ -627,6 +978,8 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           if (!staffErr && Array.isArray(remoteStaff) && remoteStaff.length > 0) {
             setCashierStaffList(remoteStaff);
             localStorage.setItem(STORAGE_KEYS.CASHIER_STAFF, JSON.stringify(remoteStaff));
+          } else if (staffErr) {
+            console.error('[StoreContext] Failed fetching cashier_staff:', staffErr);
           }
         } catch (err) {
           console.warn('Error loading cashier_staff from Supabase:', err);
@@ -635,9 +988,9 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
       fetchInitialData();
     }
-  }, []);
+  }, [mergeFetchedOrders]);
 
-  // Live sync: products (stock), orders, order_items, contact_messages, newsletter_subscribers
+  // Live sync: products, orders, order_items, expenses, contact_messages, newsletter_subscribers, shift_reports, cashier_staff
   useEffect(() => {
     if (!supabase) return;
 
@@ -658,6 +1011,8 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       );
       if (!cancelled && !error && Array.isArray(data)) {
         setContactMessages(data);
+      } else if (error) {
+        console.error('[StoreContext] refetchContactMessages error:', error);
       }
     };
 
@@ -675,29 +1030,31 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       );
       if (!cancelled && !error && Array.isArray(data)) {
         setNewsletterSubscribers(data);
+      } else if (error) {
+        console.error('[StoreContext] refetchNewsletterSubscribers error:', error);
       }
     };
 
-    const refetchOrders = async () => {
+    const refetchOrders = async (reason = 'refetchOrders') => {
+      const currentView = activeViewRef.current;
+      const currentPeriod = ownerPeriodRef.current;
       const { data, error } = await cachedSupabaseQuery<Order[]>(
-        'orders',
+        currentView === 'owner' ? `orders_owner_${currentPeriod}` : 'orders_cashier_active',
         async () => {
-          const { data: ordersData, error: ordersErr } = await client
-            .from('orders')
-            .select('*')
-            .order('created_at', { ascending: false });
-          if (ordersErr || !ordersData) return { data: null, error: ordersErr };
-          const { data: itemsData } = await client.from('order_items').select('*');
-          return { data: assembleOrders(ordersData, itemsData), error: null };
+          if (currentView === 'owner') {
+            return fetchPaginatedOwnerPeriodOrders(client, currentPeriod);
+          }
+          return fetchPaginatedActiveUnarchivedOrders(client);
         },
         { table: 'orders', forceRefresh: true }
       );
       if (!cancelled && !error && Array.isArray(data)) {
-        setOrders((prevLocal) => {
-          const remoteMap = new Map(data.map((ro) => [ro.id, ro]));
-          const unsyncedLocal = prevLocal.filter((lo) => lo.id.startsWith('ord-local-') && !remoteMap.has(lo.id));
-          return [...data, ...unsyncedLocal];
-        });
+        updateOrdersState(
+          (prevLocal) => mergeFetchedOrders(prevLocal, data, false),
+          reason
+        );
+      } else if (error) {
+        console.error('[StoreContext] refetchOrders error:', error);
       }
     };
 
@@ -715,53 +1072,65 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       );
       if (!cancelled && !error && Array.isArray(data)) {
         setProducts(data);
+      } else if (error) {
+        console.error('[StoreContext] refetchProducts error:', error);
       }
     };
 
     const refetchExpenses = async () => {
+      const currentView = activeViewRef.current;
+      const currentPeriod = ownerPeriodRef.current;
       const { data, error } = await cachedSupabaseQuery<Expense[]>(
-        'expenses',
+        currentView === 'owner' ? `expenses_owner_${currentPeriod}` : 'expenses_cashier_active',
         async () => {
-          const res = await client
-            .from('expenses')
-            .select('*')
-            .order('created_at', { ascending: false });
-          return { data: (res.data || []).map(normalizeExpenseRow), error: res.error };
+          if (currentView === 'owner') {
+            return fetchPaginatedExpenses(client, getCairoPeriodBoundsIso(currentPeriod));
+          }
+          return fetchPaginatedExpenses(client);
         },
         { table: 'expenses', forceRefresh: true }
       );
       if (!cancelled && !error && Array.isArray(data)) {
         setExpenses((prevLocal) => {
-          const remoteMap = new Map(data.map((re) => [re.id, re]));
-          const unsyncedLocal = prevLocal.filter((le) => le.id.startsWith('exp-local-') && !remoteMap.has(le.id));
-          return [...data, ...unsyncedLocal];
+          const mergedMap = new Map<string, Expense>();
+          for (const re of data) mergedMap.set(re.id, re);
+          for (const le of prevLocal) {
+            if (!mergedMap.has(le.id) && le.id.startsWith('exp-local-')) {
+              mergedMap.set(le.id, le);
+            }
+          }
+          return Array.from(mergedMap.values()).sort(
+            (a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
+          );
         });
+      } else if (error) {
+        console.error('[StoreContext] refetchExpenses error:', error);
       }
     };
 
     const refetchShiftReports = async () => {
       const { data, error } = await cachedSupabaseQuery<ShiftReport[]>(
         'shift_reports',
-        async () => {
-          const res = await client
-            .from('shift_reports')
-            .select('*')
-            .order('created_at', { ascending: false });
-          return { data: res.data as ShiftReport[], error: res.error };
-        },
+        async () => fetchPaginatedShiftReports(client),
         { table: 'shift_reports', forceRefresh: true }
       );
       if (!cancelled && !error && Array.isArray(data)) {
         setShiftReports(data);
+      } else if (error) {
+        console.error('[StoreContext] refetchShiftReports error:', error);
       }
     };
 
     const refetchStaff = async () => {
       try {
-        const { data: staffData } = await client
+        const { data: staffData, error } = await client
           .from('cashier_staff')
           .select('*')
           .order('created_at', { ascending: true });
+        if (error) {
+          console.error('[StoreContext] refetchStaff error:', error);
+          return;
+        }
         if (!cancelled && staffData && Array.isArray(staffData)) {
           setCashierStaffList(staffData);
           localStorage.setItem(STORAGE_KEYS.CASHIER_STAFF, JSON.stringify(staffData));
@@ -805,61 +1174,309 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'orders' },
-        () => {
+        (payload) => {
           invalidateCache('orders');
-          void refetchOrders();
+          if (payload.eventType === 'DELETE') {
+            const deletedId = (payload.old as { id?: string } | null)?.id;
+            if (deletedId) {
+              updateOrdersState(
+                (prev) => prev.filter((o) => o.id !== deletedId),
+                'realtime:orders:DELETE'
+              );
+            }
+            return;
+          }
+
+          const row = payload.new as Record<string, any> | null;
+          if (!row?.id) return;
+          const rowId = String(row.id);
+
+          if (payload.eventType === 'INSERT') {
+            const bufferedItems = pendingOrderItemsRef.current.get(rowId) || [];
+            pendingOrderItemsRef.current.delete(rowId);
+            const incomingOrder = normalizeOrderRow(row, bufferedItems);
+
+            updateOrdersState((prev) => {
+              const existingIdx = prev.findIndex((o) => o.id === rowId);
+              if (existingIdx !== -1) {
+                const next = [...prev];
+                const existing = next[existingIdx];
+                next[existingIdx] = {
+                  ...existing,
+                  ...incomingOrder,
+                  items: incomingOrder.items.length > 0 ? incomingOrder.items : existing.items,
+                };
+                return next;
+              }
+              return [incomingOrder, ...prev];
+            }, 'realtime:orders:INSERT');
+
+            if (
+              !soundPlayedOrderIdsRef.current.has(rowId) &&
+              (activeViewRef.current === 'cashier' || activeViewRef.current === 'owner')
+            ) {
+              soundPlayedOrderIdsRef.current.add(rowId);
+              playNewOrderSound();
+            }
+            return;
+          }
+
+          // UPDATE: Patch ONLY fields explicitly present in payload.new while preserving items
+          updateOrdersState((prev) => {
+            const idx = prev.findIndex((o) => o.id === rowId);
+            if (idx === -1) {
+              const bufferedItems = pendingOrderItemsRef.current.get(rowId) || [];
+              pendingOrderItemsRef.current.delete(rowId);
+              return [normalizeOrderRow(row, bufferedItems), ...prev];
+            }
+            const next = [...prev];
+            const existing = next[idx];
+            const patched: Order = { ...existing };
+
+            if ('order_number' in row && row.order_number != null) patched.order_number = row.order_number;
+            if ('order_type' in row && row.order_type != null) patched.order_type = row.order_type;
+            if ('customer_name' in row && row.customer_name != null) patched.customer_name = row.customer_name;
+            if ('customer_phone' in row && row.customer_phone != null) patched.customer_phone = row.customer_phone;
+            if ('staff_name' in row) patched.staff_name = row.staff_name || undefined;
+            if ('table_number' in row) patched.table_number = row.table_number || undefined;
+            if ('delivery_address' in row) patched.delivery_address = row.delivery_address || undefined;
+            if ('pickup_time' in row) patched.pickup_time = row.pickup_time || undefined;
+            if ('notes' in row) patched.notes = row.notes || undefined;
+            if ('payment_method' in row && row.payment_method != null) patched.payment_method = row.payment_method;
+            if ('transfer_from_phone' in row) patched.transfer_from_phone = row.transfer_from_phone || undefined;
+            if ('amount_transferred' in row) {
+              patched.amount_transferred = row.amount_transferred != null ? roundMoney(row.amount_transferred) : undefined;
+            }
+            if ('subtotal' in row && row.subtotal != null) patched.subtotal = roundMoney(row.subtotal);
+            if ('delivery_fee' in row && row.delivery_fee != null) patched.delivery_fee = roundMoney(row.delivery_fee);
+            if ('discount_total' in row && row.discount_total != null) patched.discount_total = roundMoney(row.discount_total);
+            if ('total' in row && row.total != null) patched.total = roundMoney(row.total);
+            if ('status' in row && row.status != null) patched.status = row.status;
+            if ('shift_id' in row) patched.shift_id = row.shift_id || undefined;
+            if ('is_archived' in row) patched.is_archived = Boolean(row.is_archived);
+            if ('is_monthly_archived' in row) patched.is_monthly_archived = Boolean(row.is_monthly_archived);
+            if ('stock_restored' in row && row.stock_restored != null) {
+              patched.stock_restored = Boolean(row.stock_restored);
+            }
+
+            next[idx] = patched;
+            return next;
+          }, 'realtime:orders:UPDATE');
         }
       )
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'order_items' },
-        () => {
+        (payload) => {
           invalidateCache('orders');
-          void refetchOrders();
+          if (payload.eventType === 'DELETE') {
+            const oldItem = payload.old as { id?: string; order_id?: string; product_id?: string } | null;
+            if (!oldItem?.order_id) return;
+            const targetOrderId = String(oldItem.order_id);
+            updateOrdersState(
+              (prev) =>
+                prev.map((o) => {
+                  if (o.id !== targetOrderId) return o;
+                  const filtered = o.items.filter((it: any) => {
+                    if (oldItem.id && it.id) return String(it.id) !== String(oldItem.id);
+                    if (oldItem.product_id) return it.product_id !== oldItem.product_id;
+                    return true;
+                  });
+                  return { ...o, items: filtered };
+                }),
+              'realtime:order_items:DELETE'
+            );
+            return;
+          }
+
+          const rawItem = payload.new as Record<string, any> | null;
+          if (!rawItem?.order_id) return;
+          const orderId = String(rawItem.order_id);
+          const normalizedItem = normalizeOrderItemRow(rawItem);
+
+          const hasParentOrder = ordersRef.current.some((o) => o.id === orderId);
+          if (!hasParentOrder) {
+            const existingBuffered = pendingOrderItemsRef.current.get(orderId) || [];
+            const alreadyIdx = existingBuffered.findIndex(
+              (b) => (normalizedItem.id && b.id === normalizedItem.id)
+            );
+            if (alreadyIdx >= 0) {
+              existingBuffered[alreadyIdx] = normalizedItem;
+            } else {
+              existingBuffered.push(normalizedItem);
+            }
+            pendingOrderItemsRef.current.set(orderId, existingBuffered);
+            return;
+          }
+
+          updateOrdersState(
+            (prev) =>
+              prev.map((o) => {
+                if (o.id !== orderId) return o;
+                const currentItems = [...(o.items || [])] as Array<OrderItem & { id?: string }>;
+                const matchIdx = currentItems.findIndex((it) => {
+                  if (normalizedItem.id && it.id) return String(it.id) === String(normalizedItem.id);
+                  return (
+                    !it.id &&
+                    it.product_id === normalizedItem.product_id &&
+                    it.variant_id === normalizedItem.variant_id &&
+                    it.quantity === normalizedItem.quantity
+                  );
+                });
+                if (matchIdx >= 0) {
+                  currentItems[matchIdx] = { ...currentItems[matchIdx], ...normalizedItem };
+                } else {
+                  currentItems.push(normalizedItem);
+                }
+                return { ...o, items: currentItems };
+              }),
+            'realtime:order_items:UPSERT'
+          );
         }
       )
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'expenses' },
-        () => {
+        (payload) => {
           invalidateCache('expenses');
+          if (payload.eventType === 'DELETE') {
+            const deletedId = (payload.old as { id?: string } | null)?.id;
+            if (deletedId) {
+              setExpenses((prev) => prev.filter((e) => e.id !== deletedId));
+            }
+            return;
+          }
+          const row = payload.new as Record<string, any> | null;
+          if (row?.id) {
+            const incoming = normalizeExpenseRow(row);
+            setExpenses((prev) => {
+              const idx = prev.findIndex((e) => e.id === incoming.id);
+              if (idx === -1) return [incoming, ...prev];
+              const next = [...prev];
+              next[idx] = { ...next[idx], ...incoming };
+              return next;
+            });
+            return;
+          }
           void refetchExpenses();
         }
       )
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'contact_messages' },
-        () => {
+        (payload) => {
           invalidateCache('contact_messages');
+          if (payload.eventType === 'DELETE') {
+            const deletedId = (payload.old as { id?: string } | null)?.id;
+            if (deletedId) {
+              setContactMessages((prev) => prev.filter((m) => m.id !== deletedId));
+            }
+            return;
+          }
+          const row = payload.new as ContactMessage | null;
+          if (row?.id) {
+            setContactMessages((prev) => {
+              const idx = prev.findIndex((m) => m.id === row.id);
+              if (idx === -1) return [row, ...prev];
+              const next = [...prev];
+              next[idx] = { ...next[idx], ...row };
+              return next;
+            });
+            return;
+          }
           void refetchContactMessages();
         }
       )
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'newsletter_subscribers' },
-        () => {
+        (payload) => {
           invalidateCache('newsletter_subscribers');
+          if (payload.eventType === 'DELETE') {
+            const deletedId = (payload.old as { id?: string } | null)?.id;
+            if (deletedId) {
+              setNewsletterSubscribers((prev) => prev.filter((s) => s.id !== deletedId));
+            }
+            return;
+          }
+          const row = payload.new as NewsletterSubscriber | null;
+          if (row?.id) {
+            setNewsletterSubscribers((prev) => {
+              const idx = prev.findIndex((s) => s.id === row.id);
+              if (idx === -1) return [row, ...prev];
+              const next = [...prev];
+              next[idx] = { ...next[idx], ...row };
+              return next;
+            });
+            return;
+          }
           void refetchNewsletterSubscribers();
         }
       )
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'shift_reports' },
-        () => {
+        (payload) => {
           invalidateCache('shift_reports');
+          if (payload.eventType === 'DELETE') {
+            const deletedId = (payload.old as { id?: string } | null)?.id;
+            if (deletedId) {
+              setShiftReports((prev) => prev.filter((sr) => sr.id !== deletedId));
+            }
+            return;
+          }
+          const row = payload.new as ShiftReport | null;
+          if (row?.id) {
+            setShiftReports((prev) => {
+              const idx = prev.findIndex((sr) => sr.id === row.id);
+              if (idx === -1) return [row, ...prev];
+              const next = [...prev];
+              next[idx] = { ...next[idx], ...row };
+              return next;
+            });
+            return;
+          }
           void refetchShiftReports();
         }
       )
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'cashier_staff' },
-        () => {
+        (payload) => {
+          if (payload.eventType === 'DELETE') {
+            const deletedId = (payload.old as { id?: string } | null)?.id;
+            if (deletedId) {
+              setCashierStaffList((prev) => {
+                const next = prev.filter((s) => s.id !== deletedId);
+                localStorage.setItem(STORAGE_KEYS.CASHIER_STAFF, JSON.stringify(next));
+                return next;
+              });
+            }
+            return;
+          }
+          const row = payload.new as CashierStaff | null;
+          if (row?.id) {
+            setCashierStaffList((prev) => {
+              const idx = prev.findIndex((s) => s.id === row.id);
+              const next = idx === -1 ? [...prev, row] : prev.map((s) => (s.id === row.id ? { ...s, ...row } : s));
+              localStorage.setItem(STORAGE_KEYS.CASHIER_STAFF, JSON.stringify(next));
+              return next;
+            });
+            return;
+          }
           void refetchStaff();
         }
       )
       .subscribe((status) => {
         if (status === 'SUBSCRIBED') {
           console.info(`[StoreContext] Realtime subscribed: ${REALTIME_TABLES.join(', ')}`);
+          if (hasCompletedInitialSubscriptionRef.current) {
+            // Safe merge-by-id reconcile after WebSocket reconnect
+            void refetchOrders('realtime:reconnect');
+            void refetchExpenses();
+          } else {
+            hasCompletedInitialSubscriptionRef.current = true;
+          }
         }
       });
 
@@ -867,7 +1484,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       cancelled = true;
       void client.removeChannel(channel);
     };
-  }, []);
+  }, [mergeFetchedOrders]);
 
   useEffect(() => {
     localStorage.setItem(STORAGE_KEYS.CONTACT_MESSAGES, JSON.stringify(contactMessages));
@@ -1385,7 +2002,9 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     try {
       const saved = localStorage.getItem(STORAGE_KEYS.CASHIER_STAFF);
       if (saved) return JSON.parse(saved);
-    } catch {}
+    } catch (err) {
+      console.warn('[StoreContext] Failed reading cashier_staff cache:', err);
+    }
     return [
       { id: 'staff-1', name: 'أحمد إمام', created_at: new Date().toISOString() },
       { id: 'staff-2', name: 'كابتن الصالة', created_at: new Date().toISOString() },
@@ -1397,28 +2016,43 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     if (!trimmed) return false;
 
     const newStaff: CashierStaff = {
-      id: `staff-${Date.now()}`,
+      id: generateUuid(),
       name: trimmed,
+      is_active: true,
       created_at: new Date().toISOString(),
     };
 
+    if (supabase) {
+      try {
+        const { error } = await supabase.from('cashier_staff').insert({
+          id: newStaff.id,
+          name: newStaff.name,
+          is_active: true,
+          created_at: newStaff.created_at,
+        });
+        if (error) {
+          console.error('[StoreContext] Failed to insert cashier_staff to Supabase:', error);
+          showToast(
+            language === 'ar'
+              ? `فشل إضافة الموظف: ${error.message}`
+              : `Failed to add staff member: ${error.message}`,
+            'error'
+          );
+          return false;
+        }
+      } catch (err: any) {
+        console.error('[StoreContext] Exception inserting cashier_staff:', err);
+        showToast(language === 'ar' ? 'فشل إضافة الموظف' : 'Failed to add staff member', 'error');
+        return false;
+      }
+    }
+
     setCashierStaffList((prev) => {
+      if (prev.some((s) => s.id === newStaff.id)) return prev;
       const next = [...prev, newStaff];
       localStorage.setItem(STORAGE_KEYS.CASHIER_STAFF, JSON.stringify(next));
       return next;
     });
-
-    if (supabase) {
-      try {
-        await supabase.from('cashier_staff').insert({
-          id: newStaff.id,
-          name: newStaff.name,
-          created_at: newStaff.created_at,
-        });
-      } catch (err) {
-        console.warn('Failed to insert cashier_staff to Supabase:', err);
-      }
-    }
 
     showToast(
       language === 'ar'
@@ -1431,19 +2065,32 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   const removeCashierStaff = async (id: string): Promise<boolean> => {
     const target = cashierStaffList.find((s) => s.id === id);
+
+    if (supabase) {
+      try {
+        const { error } = await supabase.from('cashier_staff').delete().eq('id', id);
+        if (error) {
+          console.error('[StoreContext] Failed to delete cashier_staff from Supabase:', error);
+          showToast(
+            language === 'ar'
+              ? `فشل حذف الموظف: ${error.message}`
+              : `Failed to delete staff member: ${error.message}`,
+            'error'
+          );
+          return false;
+        }
+      } catch (err) {
+        console.error('[StoreContext] Exception deleting cashier_staff:', err);
+        showToast(language === 'ar' ? 'فشل حذف الموظف' : 'Failed to remove staff member', 'error');
+        return false;
+      }
+    }
+
     setCashierStaffList((prev) => {
       const next = prev.filter((s) => s.id !== id);
       localStorage.setItem(STORAGE_KEYS.CASHIER_STAFF, JSON.stringify(next));
       return next;
     });
-
-    if (supabase) {
-      try {
-        await supabase.from('cashier_staff').delete().eq('id', id);
-      } catch (err) {
-        console.warn('Failed to delete cashier_staff from Supabase:', err);
-      }
-    }
 
     showToast(
       language === 'ar'
@@ -1455,19 +2102,31 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const toggleCashierStaff = async (id: string, is_active: boolean): Promise<boolean> => {
+    if (supabase) {
+      try {
+        const { error } = await supabase.from('cashier_staff').update({ is_active }).eq('id', id);
+        if (error) {
+          console.error('[StoreContext] Failed updating cashier_staff in Supabase:', error);
+          showToast(
+            language === 'ar'
+              ? `فشل تحديث حالة الموظف: ${error.message}`
+              : `Failed to update staff status: ${error.message}`,
+            'error'
+          );
+          return false;
+        }
+      } catch (err) {
+        console.error('[StoreContext] Exception updating cashier_staff:', err);
+        showToast(language === 'ar' ? 'فشل تحديث حالة الموظف' : 'Failed to update staff status', 'error');
+        return false;
+      }
+    }
+
     setCashierStaffList((prev) => {
       const next = prev.map((s) => (s.id === id ? { ...s, is_active } : s));
       localStorage.setItem(STORAGE_KEYS.CASHIER_STAFF, JSON.stringify(next));
       return next;
     });
-
-    if (supabase) {
-      try {
-        await supabase.from('cashier_staff').update({ is_active }).eq('id', id);
-      } catch (err) {
-        console.warn('Failed to update cashier_staff in Supabase:', err);
-      }
-    }
 
     showToast(
       language === 'ar'
@@ -1516,17 +2175,19 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         typeof selectedSizeOrVariant === 'string' ? selectedSizeOrVariant : 'small';
     }
 
-    const basePrice = chosenVariant
-      ? resolveVariantPrice(currentProduct, chosenVariant)
-      : effectiveSize === 'large'
-      ? (Number(currentProduct.price_large) || currentProduct.price)
-      : effectiveSize === 'small'
-      ? (Number(currentProduct.price_small) || currentProduct.price)
-      : (currentProduct.discount_price ?? currentProduct.price);
+    const basePrice = roundMoney(
+      chosenVariant
+        ? resolveVariantPrice(currentProduct, chosenVariant)
+        : effectiveSize === 'large'
+        ? (Number(currentProduct.price_large) || currentProduct.price)
+        : effectiveSize === 'small'
+        ? (Number(currentProduct.price_small) || currentProduct.price)
+        : (currentProduct.discount_price ?? currentProduct.price)
+    );
 
     const nonSizeAddons = selectedAddons.filter((a) => a.category !== 'size');
-    const addonTotal = nonSizeAddons.reduce((sum, a) => sum + (Number(a.price) || 0), 0);
-    const unitPrice = basePrice + addonTotal;
+    const addonTotal = roundMoney(nonSizeAddons.reduce((sum, a) => sum + (Number(a.price) || 0), 0));
+    const unitPrice = roundMoney(basePrice + addonTotal);
 
     const variantLabel = chosenVariant
       ? getVariantLabel(chosenVariant, language)
@@ -1562,7 +2223,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
                 ...item,
                 quantity: newQty,
                 unit_price: unitPrice,
-                total_price: newQty * unitPrice,
+                total_price: roundMoney(newQty * unitPrice),
                 stock: currentProduct.stock,
               }
             : item
@@ -1581,7 +2242,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         variant_id: chosenVariant?.id,
         variant_label: variantLabel,
         selected_size: effectiveSize,
-        total_price: quantity * unitPrice,
+        total_price: roundMoney(quantity * unitPrice),
         image: product.image,
         stock: currentProduct.stock,
       };
@@ -1621,7 +2282,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     if (!item) return;
 
     const currentProduct = products.find((p) => p.id === item.product_id);
-    const availableStock = currentProduct ? currentProduct.stock : item.stock;
+    const availableStock = Math.max(0, currentProduct ? currentProduct.stock : item.stock);
 
     if (quantity > availableStock) {
       showToast(
@@ -1640,7 +2301,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           ? {
               ...i,
               quantity,
-              total_price: quantity * i.unit_price,
+              total_price: roundMoney(quantity * i.unit_price),
             }
           : i
       )
@@ -1650,16 +2311,18 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const clearCart = () => setCart([]);
 
   const cartCount = cart.reduce((sum, item) => sum + item.quantity, 0);
-  const cartSubtotal = cart.reduce((sum, item) => sum + item.total_price, 0);
+  const cartSubtotal = roundMoney(cart.reduce((sum, item) => sum + item.total_price, 0));
 
   // Calculate discount total
-  const cartDiscount = cart.reduce((sum, item) => {
-    const prod = products.find((p) => p.id === item.product_id);
-    if (prod && prod.discount_price && prod.discount_price < prod.price) {
-      return sum + (prod.price - prod.discount_price) * item.quantity;
-    }
-    return sum;
-  }, 0);
+  const cartDiscount = roundMoney(
+    cart.reduce((sum, item) => {
+      const prod = products.find((p) => p.id === item.product_id);
+      if (prod && prod.discount_price && prod.discount_price < prod.price) {
+        return sum + (prod.price - prod.discount_price) * item.quantity;
+      }
+      return sum;
+    }, 0)
+  );
 
   const cartTotal = cartSubtotal;
 
@@ -1674,101 +2337,163 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     return [];
   });
 
+  const ordersRef = useRef<Order[]>(orders);
+
+  const updateOrdersState = useCallback(
+    (updater: (prev: Order[]) => Order[], reason: string) => {
+      setOrders((prev) => {
+        const next = updater(prev);
+        const nextIds = new Set(next.map((o) => o.id));
+        for (const oldOrder of prev) {
+          if (!nextIds.has(oldOrder.id)) {
+            console.warn('[OrderRemovedFromState]', {
+              id: oldOrder.id,
+              order_number: oldOrder.order_number,
+              reason,
+              status: oldOrder.status,
+              is_archived: oldOrder.is_archived,
+              is_monthly_archived: oldOrder.is_monthly_archived,
+              created_at: oldOrder.created_at,
+              timestamp: new Date().toISOString(),
+            });
+          }
+        }
+        ordersRef.current = next;
+        return next;
+      });
+    },
+    []
+  );
+
   useEffect(() => {
+    ordersRef.current = orders;
     localStorage.setItem(STORAGE_KEYS.ORDERS, JSON.stringify(orders));
   }, [orders]);
 
-  // Last shift reset timestamp (to filter Cashier daily view)
-  const [lastShiftReset, setLastShiftReset] = useState<string>(() => {
+  // Last shift reset timestamp (kept for compatibility)
+  const [, setLastShiftReset] = useState<string>(() => {
     return localStorage.getItem(STORAGE_KEYS.SHIFT_RESET_TIMESTAMP) || new Date(0).toISOString();
   });
 
-  // Daily orders (active non-archived orders created within today's calendar date)
+  // Daily orders (active non-archived orders created within today's Africa/Cairo calendar date)
   const dailyOrders = orders.filter((o) => {
-    if (o.is_archived) return false;
-    const orderDate = new Date(o.created_at);
-    const now = new Date();
-    const isToday =
-      orderDate.getFullYear() === now.getFullYear() &&
-      orderDate.getMonth() === now.getMonth() &&
-      orderDate.getDate() === now.getDate();
-    return isToday;
+    if (o.is_archived || o.is_monthly_archived) return false;
+    return isSameCairoDay(o.created_at);
   });
 
   const [activeReceiptOrder, setActiveReceiptOrder] = useState<Order | null>(null);
 
-  // Place order with auto-decrement stock
+  // Place order with atomic DB stock trigger + optimistic UI + strict error checks
   const placeOrder = (
     orderData: Omit<Order, 'id' | 'order_number' | 'created_at' | 'status'>
   ): Order | null => {
-    // 1. Strict Stock Validation
+    if (!orderData.items || orderData.items.length === 0) {
+      showToast(
+        language === 'ar' ? 'لا يمكن إرسال طلب فارغ' : 'Cannot place an empty order',
+        'error'
+      );
+      return null;
+    }
+
+    // 1. Validate numeric fields and strict stock availability
+    const totalCheck = parseValidAmount(orderData.total, { min: 0, max: MAX_MONEY_AMOUNT });
+    const subtotalCheck = parseValidAmount(orderData.subtotal, { min: 0, max: MAX_MONEY_AMOUNT });
+    const deliveryFeeCheck = parseValidAmount(orderData.delivery_fee ?? 0, { min: 0, max: 1000 });
+    const discountCheck = parseValidAmount(orderData.discount_total ?? 0, { min: 0, max: MAX_MONEY_AMOUNT });
+
+    if (!totalCheck.ok || !subtotalCheck.ok || !deliveryFeeCheck.ok || !discountCheck.ok) {
+      showToast(
+        language === 'ar' ? 'القيم المالية للطلب غير صالحة' : 'Order monetary values are invalid',
+        'error'
+      );
+      return null;
+    }
+
     for (const item of orderData.items) {
+      if (!Number.isFinite(item.quantity) || item.quantity <= 0 || item.quantity > 1000) {
+        showToast(
+          language === 'ar' ? 'كمية الصنف غير صالحة' : 'Invalid item quantity',
+          'error'
+        );
+        return null;
+      }
       const product = products.find((p) => p.id === item.product_id);
       if (!product || product.stock < item.quantity) {
         showToast(
           language === 'ar'
-            ? `عذراً، الصنف "${item.product_name_ar}" غير متوفر بالكمية المطلوبة (المتبقي: ${product ? product.stock : 0})`
-            : `Sorry, "${item.product_name_en}" is not available in requested quantity (Left: ${product ? product.stock : 0})`,
+            ? `عذراً، الصنف "${item.product_name_ar}" غير متوفر بالكمية المطلوبة (المتبقي: ${product ? Math.max(0, product.stock) : 0})`
+            : `Sorry, "${item.product_name_en}" is not available in requested quantity (Left: ${product ? Math.max(0, product.stock) : 0})`,
           'error'
         );
         return null;
       }
     }
 
-    // 2. Auto-decrement stock in database / state
+    // 2. Optimistically decrement stock in local UI state (DB decrement is executed atomically by trigger on_order_item_created)
     setProducts((prev) =>
       prev.map((prod) => {
         const matchingItems = orderData.items.filter((i) => i.product_id === prod.id);
         const totalQty = matchingItems.reduce((acc, curr) => acc + curr.quantity, 0);
         if (totalQty > 0) {
-          const newStock = Math.max(0, prod.stock - totalQty);
-          if (supabase) {
-            supabase
-              .from('products')
-              .update({ stock: newStock })
-              .eq('id', prod.id)
-              .then(({ error }) => {
-                if (error) console.warn(`Failed to decrement stock for product ${prod.id} in Supabase:`, error);
-              });
-          }
           return {
             ...prod,
-            stock: newStock,
+            stock: Math.max(0, prod.stock - totalQty),
           };
         }
         return prod;
       })
     );
 
-    // 3. Create the order
+    // 3. Create the order with UUID & collision-resistant CH- order_number
     const dateStr = new Date().toISOString();
-    const randomNum = Math.floor(1000 + Math.random() * 9000);
-    const orderNumber = `CH-${randomNum}`;
+    const orderId = generateUuid();
+    const orderNumber = generateOrderNumber();
+
+    const normalizedItems: OrderItem[] = orderData.items.map((item) => ({
+      ...item,
+      unit_price: roundMoney(item.unit_price),
+      total_price: roundMoney(item.total_price),
+      addon_total: roundMoney(item.addon_total || 0),
+    }));
 
     const newOrder: Order = {
       ...orderData,
-      id: `ord-${Date.now()}`,
+      items: normalizedItems,
+      subtotal: subtotalCheck.value,
+      delivery_fee: deliveryFeeCheck.value,
+      discount_total: discountCheck.value,
+      total: totalCheck.value,
+      amount_transferred:
+        orderData.amount_transferred != null ? roundMoney(orderData.amount_transferred) : undefined,
+      id: orderId,
       order_number: orderNumber,
       status: 'pending',
+      is_archived: false,
+      is_monthly_archived: false,
       created_at: dateStr,
     };
 
-    setOrders((prev) => [newOrder, ...prev]);
+    if (supabase) {
+      pendingSyncOrderIdsRef.current.add(newOrder.id);
+    }
+
+    updateOrdersState((prev) => [newOrder, ...prev], 'placeOrder:optimisticAdd');
     clearCart();
     setActiveReceiptOrder(newOrder);
 
-    // Invalidate orders and products cache
     invalidateCache('orders');
     invalidateCache('products');
 
-    // Async push to Supabase if connected
+    // 4. Persist to Supabase checking all errors (no silent catches; on order_items failure, cancel with note instead of deleting)
     if (supabase) {
+      const client = supabase;
       (async () => {
         try {
-          // 1. Insert order record
-          await supabase.from('orders').insert({
+          let activeOrderNumber = newOrder.order_number;
+
+          const buildOrderPayload = (ordNum: string) => ({
             id: newOrder.id,
-            order_number: newOrder.order_number,
+            order_number: ordNum,
             order_type: newOrder.order_type,
             customer_name: newOrder.customer_name,
             customer_phone: newOrder.customer_phone,
@@ -1779,7 +2504,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             notes: newOrder.notes || null,
             payment_method: newOrder.payment_method,
             transfer_from_phone: newOrder.transfer_from_phone || null,
-            amount_transferred: newOrder.amount_transferred || null,
+            amount_transferred: newOrder.amount_transferred ?? null,
             subtotal: newOrder.subtotal,
             delivery_fee: newOrder.delivery_fee,
             discount_total: newOrder.discount_total,
@@ -1789,9 +2514,51 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             created_at: newOrder.created_at,
           });
 
-          // 2. Insert order items
-          const itemsPayload = newOrder.items.map((item, idx) => ({
-            id: `item-${Date.now()}-${idx}`,
+          let { error: ordInsertErr } = await client.from('orders').insert(buildOrderPayload(activeOrderNumber));
+
+          // Retry once with a new order_number if unique constraint (23505) occurred
+          if (ordInsertErr && ordInsertErr.code === '23505') {
+            activeOrderNumber = generateOrderNumber();
+            const retryRes = await client.from('orders').insert(buildOrderPayload(activeOrderNumber));
+            ordInsertErr = retryRes.error;
+            if (!ordInsertErr) {
+              updateOrdersState(
+                (prev) => prev.map((o) => (o.id === newOrder.id ? { ...o, order_number: activeOrderNumber } : o)),
+                'placeOrder:retryOrderNumber'
+              );
+              setActiveReceiptOrder((curr) =>
+                curr && curr.id === newOrder.id ? { ...curr, order_number: activeOrderNumber } : curr
+              );
+            }
+          }
+
+          if (ordInsertErr) {
+            console.error('[StoreContext] Failed inserting order into Supabase:', ordInsertErr);
+            pendingSyncOrderIdsRef.current.delete(newOrder.id);
+            // Roll back optimistic stock & remove unsaved order so cashier knows immediately it failed
+            setProducts((prev) =>
+              prev.map((prod) => {
+                const matchingItems = newOrder.items.filter((i) => i.product_id === prod.id);
+                const totalQty = matchingItems.reduce((acc, curr) => acc + curr.quantity, 0);
+                return totalQty > 0 ? { ...prod, stock: prod.stock + totalQty } : prod;
+              })
+            );
+            updateOrdersState(
+              (prev) => prev.filter((o) => o.id !== newOrder.id),
+              'placeOrder:rollback_orders_insert_failed'
+            );
+            showToast(
+              language === 'ar'
+                ? `فشل حفظ الطلب في قاعدة البيانات (${ordInsertErr.message}). يرجى المحاولة مرة أخرى.`
+                : `Failed to save order to database (${ordInsertErr.message}). Please try again.`,
+              'error'
+            );
+            return;
+          }
+
+          // Insert order items (triggers on_order_item_created stock decrement atomically in DB)
+          const itemsPayload = newOrder.items.map((item) => ({
+            id: generateUuid(),
             order_id: newOrder.id,
             product_id: item.product_id || null,
             product_name_en: item.product_name_en,
@@ -1803,19 +2570,56 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             variant_id: item.variant_id || null,
             variant_label: item.variant_label || null,
             selected_addons: item.selected_addons || [],
-            addon_total: Number(item.addon_total) || 0,
+            addon_total: roundMoney(item.addon_total || 0),
           }));
 
           if (itemsPayload.length > 0) {
-            await supabase.from('order_items').insert(itemsPayload);
+            const { error: itemsErr } = await client.from('order_items').insert(itemsPayload);
+            if (itemsErr) {
+              console.error('[StoreContext] Failed inserting order_items into Supabase:', itemsErr);
+              const cancelNote = newOrder.notes
+                ? `${newOrder.notes} | فشل حفظ أصناف الطلب - تم الإلغاء تلقائياً`
+                : 'فشل حفظ أصناف الطلب - تم الإلغاء تلقائياً';
+
+              // Never delete the order: mark cancelled with diagnostic note
+              const { error: cancelErr } = await client
+                .from('orders')
+                .update({ status: 'cancelled', notes: cancelNote })
+                .eq('id', newOrder.id);
+              if (cancelErr) {
+                console.error('[StoreContext] Failed marking order cancelled after items insert failure:', cancelErr);
+              }
+
+              updateOrdersState(
+                (prev) =>
+                  prev.map((o) =>
+                    o.id === newOrder.id ? { ...o, status: 'cancelled', notes: cancelNote } : o
+                  ),
+                'placeOrder:cancel_items_insert_failed'
+              );
+              showToast(
+                language === 'ar'
+                  ? `تعذر حفظ أصناف الطلب وتم إلغاؤه تلقائياً: ${itemsErr.message}`
+                  : `Order items failed to save and order was auto-cancelled: ${itemsErr.message}`,
+                'error'
+              );
+            }
           }
-        } catch (err) {
-          console.warn('Failed to insert order to Supabase:', err);
+        } catch (err: any) {
+          console.error('[StoreContext] Exception pushing order to Supabase:', err);
+          showToast(
+            language === 'ar'
+              ? `خطأ في الاتصال أثناء حفظ الطلب: ${err?.message || err}`
+              : `Connection error while saving order: ${err?.message || err}`,
+            'error'
+          );
+        } finally {
+          pendingSyncOrderIdsRef.current.delete(newOrder.id);
         }
       })();
     }
 
-    // Fire celebratory confetti!
+    // Fire celebratory confetti
     try {
       confetti({
         particleCount: 80,
@@ -1823,8 +2627,8 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         origin: { y: 0.6 },
         colors: ['#D4AF37', '#2B140E', '#F7E7A9', '#5E2F20'],
       });
-    } catch {
-      // ignore
+    } catch (err) {
+      console.warn('[StoreContext] Confetti notice:', err);
     }
 
     showToast(
@@ -1845,75 +2649,42 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       const isNowCancelled = status === 'cancelled';
       const wasRestored = Boolean(targetOrder.stock_restored);
 
-      // If items list in memory is empty, try to fetch from Supabase to guarantee accurate stock restore
+      // If items list in memory is empty, try to fetch from Supabase with .range() pagination
       let orderItems = targetOrder.items || [];
       if (orderItems.length === 0 && supabase) {
         try {
-          const { data: fetchedItems } = await supabase
-            .from('order_items')
-            .select('*')
-            .eq('order_id', orderId);
-          if (fetchedItems && fetchedItems.length > 0) {
-            orderItems = fetchedItems.map((fi: any) => ({
-              product_id: fi.product_id || '',
-              product_name_en: fi.product_name_en,
-              product_name_ar: fi.product_name_ar,
-              quantity: Number(fi.quantity) || 1,
-              unit_price: Number(fi.unit_price) || 0,
-              total_price: Number(fi.total_price) || 0,
-            }));
+          const { items: fetchedItems, error: fetchErr } = await fetchOrderItemsForOrderIds(
+            supabase,
+            [orderId]
+          );
+          if (fetchErr) {
+            console.error('[StoreContext] Failed fetching order_items on status update:', fetchErr);
+          } else if (fetchedItems && fetchedItems.length > 0) {
+            orderItems = fetchedItems.map(normalizeOrderItemRow);
           }
         } catch (err) {
           console.warn('Could not fetch order items for stock restoration:', err);
         }
       }
 
-      // 1. If cancelling an active order and stock hasn't been restored yet:
-      // Increment product stock by all matching item quantities
+      // Optimistic local product stock update (DB stock is restored/deducted atomically by trigger on_order_status_stock_sync)
       if (isNowCancelled && !wasRestored) {
         setProducts((prev) =>
           prev.map((prod) => {
             const matchingItems = orderItems.filter((i) => i.product_id === prod.id);
             const totalQtyToRestore = matchingItems.reduce((sum, i) => sum + i.quantity, 0);
-            if (totalQtyToRestore > 0) {
-              const newStock = prod.stock + totalQtyToRestore;
-              if (supabase) {
-                supabase
-                  .from('products')
-                  .update({ stock: newStock })
-                  .eq('id', prod.id)
-                  .then(({ error }) => {
-                    if (error) console.warn(`Failed to restore product stock for ${prod.id} in Supabase:`, error);
-                  });
-              }
-              return { ...prod, stock: newStock };
-            }
-            return prod;
+            return totalQtyToRestore > 0 ? { ...prod, stock: prod.stock + totalQtyToRestore } : prod;
           })
         );
         invalidateCache('products');
-      }
-      // 2. If un-cancelling an order back to active and stock was previously restored:
-      // Re-decrement product stock by all matching item quantities
-      else if (wasCancelled && !isNowCancelled && wasRestored) {
+      } else if (wasCancelled && !isNowCancelled && wasRestored) {
         setProducts((prev) =>
           prev.map((prod) => {
             const matchingItems = orderItems.filter((i) => i.product_id === prod.id);
             const totalQtyToDeduct = matchingItems.reduce((sum, i) => sum + i.quantity, 0);
-            if (totalQtyToDeduct > 0) {
-              const newStock = Math.max(0, prod.stock - totalQtyToDeduct);
-              if (supabase) {
-                supabase
-                  .from('products')
-                  .update({ stock: newStock })
-                  .eq('id', prod.id)
-                  .then(({ error }) => {
-                    if (error) console.warn(`Failed to re-deduct product stock for ${prod.id} in Supabase:`, error);
-                  });
-              }
-              return { ...prod, stock: newStock };
-            }
-            return prod;
+            return totalQtyToDeduct > 0
+              ? { ...prod, stock: Math.max(0, prod.stock - totalQtyToDeduct) }
+              : prod;
           })
         );
         invalidateCache('products');
@@ -1923,41 +2694,63 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       if (isNowCancelled && !wasRestored) nextStockRestored = true;
       if (wasCancelled && !isNowCancelled && wasRestored) nextStockRestored = false;
 
-      setOrders((prev) =>
-        prev.map((o) => {
-          if (o.id === orderId) {
-            return { ...o, status, stock_restored: nextStockRestored, items: orderItems };
-          }
-          return o;
-        })
+      updateOrdersState(
+        (prev) =>
+          prev.map((o) =>
+            o.id === orderId
+              ? { ...o, status, stock_restored: nextStockRestored, items: orderItems }
+              : o
+          ),
+        'updateOrderStatus'
       );
 
       invalidateCache('orders');
       if (supabase) {
-        supabase
-          .from('orders')
-          .update({ status, stock_restored: nextStockRestored })
-          .eq('id', orderId)
-          .then(({ error }) => {
-            if (error) {
-              // fallback in case stock_restored column does not exist on remote schema
-              supabase.from('orders').update({ status }).eq('id', orderId);
+        try {
+          const { error } = await supabase
+            .from('orders')
+            .update({ status, stock_restored: nextStockRestored })
+            .eq('id', orderId);
+
+          if (error) {
+            console.warn('[StoreContext] updateOrderStatus with stock_restored failed, retrying status only:', error);
+            const { error: fallbackErr } = await supabase
+              .from('orders')
+              .update({ status })
+              .eq('id', orderId);
+            if (fallbackErr) {
+              console.error('[StoreContext] Failed updating order status in Supabase:', fallbackErr);
+              showToast(
+                language === 'ar'
+                  ? `فشل تحديث حالة الطلب: ${fallbackErr.message}`
+                  : `Failed to update order status: ${fallbackErr.message}`,
+                'error'
+              );
+              return;
             }
-          });
+          }
+        } catch (err: any) {
+          console.error('[StoreContext] Exception updating order status:', err);
+        }
       }
     } else {
-      setOrders((prev) =>
-        prev.map((o) => (o.id === orderId ? { ...o, status } : o))
+      updateOrdersState(
+        (prev) => prev.map((o) => (o.id === orderId ? { ...o, status } : o)),
+        'updateOrderStatus:sameStatus'
       );
       invalidateCache('orders');
       if (supabase) {
-        supabase
-          .from('orders')
-          .update({ status })
-          .eq('id', orderId)
-          .then(({ error }) => {
-            if (error) console.warn('Failed to update order status in Supabase:', error);
-          });
+        const { error } = await supabase.from('orders').update({ status }).eq('id', orderId);
+        if (error) {
+          console.error('[StoreContext] Failed to update order status in Supabase:', error);
+          showToast(
+            language === 'ar'
+              ? `فشل تحديث حالة الطلب: ${error.message}`
+              : `Failed to update order status: ${error.message}`,
+            'error'
+          );
+          return;
+        }
       }
     }
 
@@ -1990,22 +2783,16 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   const dailyExpenses = expenses.filter((exp) => {
     if (exp.is_archived) return false;
-    const expDate = new Date(exp.created_at);
-    const now = new Date();
-    return (
-      expDate.getFullYear() === now.getFullYear() &&
-      expDate.getMonth() === now.getMonth() &&
-      expDate.getDate() === now.getDate()
-    );
+    return isSameCairoDay(exp.created_at);
   });
 
   const addExpense = (newExp: Omit<Expense, 'id' | 'created_at'>) => {
-    const parsedAmount = Number(newExp.amount);
-    if (!Number.isFinite(parsedAmount) || parsedAmount <= 0 || parsedAmount > 100000) {
+    const parsedAmount = parseValidAmount(newExp.amount, { min: 0.01, max: MAX_MONEY_AMOUNT });
+    if (!parsedAmount.ok) {
       showToast(
         language === 'ar'
-          ? 'يرجى إدخال قيمة مصروف صحيحة أكبر من 0'
-          : 'Please enter a valid expense amount greater than 0',
+          ? `يرجى إدخال قيمة مصروف صحيحة بين 0.01 و ${MAX_MONEY_AMOUNT}`
+          : `Please enter a valid expense amount between 0.01 and ${MAX_MONEY_AMOUNT}`,
         'error'
       );
       return;
@@ -2013,10 +2800,10 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
     const expense: Expense = {
       ...newExp,
-      amount: parsedAmount,
+      amount: parsedAmount.value,
       staff_name: newExp.staff_name?.trim() || undefined,
       is_archived: false,
-      id: `exp-${Date.now()}`,
+      id: generateUuid(),
       created_at: new Date().toISOString(),
     };
     setExpenses((prev) => [expense, ...prev]);
@@ -2059,7 +2846,6 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   // 7. Shifts & Reconciliation
   const [shiftReports, setShiftReports] = useState<ShiftReport[]>(() => {
-    // When Supabase is configured, start empty so real DB data (even 0 rows) is faithfully reflected
     if (supabase) return [];
     try {
       const saved = localStorage.getItem(STORAGE_KEYS.SHIFTS);
@@ -2079,16 +2865,14 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     try {
       const { data, error } = await cachedSupabaseQuery<ShiftReport[]>(
         'shift_reports',
-        async () => {
-          const res = await supabase!
-            .from('shift_reports')
-            .select('*')
-            .order('created_at', { ascending: false });
-          return { data: res.data as ShiftReport[], error: res.error };
-        },
+        async () => fetchPaginatedShiftReports(supabase!),
         { table: 'shift_reports', forceRefresh }
       );
-      if (!error && Array.isArray(data)) {
+      if (error) {
+        console.error('[StoreContext] Error refetching shift_reports:', error);
+        return;
+      }
+      if (Array.isArray(data)) {
         setShiftReports(data);
       }
     } catch (err) {
@@ -2096,178 +2880,348 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
   }, []);
 
-  const currentShiftId = `shift-${new Date().toISOString().slice(0, 10)}`;
+  // Scoped Cashier Terminal DB Loader (is_archived = false AND is_monthly_archived = false, paginated)
+  const loadCashierShiftData = useCallback(async () => {
+    if (!supabase) return;
+    const client = supabase;
+    try {
+      const [ordersRes, expensesRes] = await Promise.all([
+        cachedSupabaseQuery<Order[]>(
+          'orders_cashier_active',
+          async () => fetchPaginatedActiveUnarchivedOrders(client),
+          { table: 'orders', forceRefresh: true }
+        ),
+        cachedSupabaseQuery<Expense[]>(
+          'expenses_cashier_active',
+          async () => fetchPaginatedExpenses(client),
+          { table: 'expenses', forceRefresh: true }
+        ),
+      ]);
+
+      if (!ordersRes.error && Array.isArray(ordersRes.data)) {
+        for (const ro of ordersRes.data) {
+          soundPlayedOrderIdsRef.current.add(ro.id);
+        }
+        updateOrdersState(
+          (prevLocal) => mergeFetchedOrders(prevLocal, ordersRes.data!, false),
+          'loadCashierShiftData:orders'
+        );
+      } else if (ordersRes.error) {
+        console.error('[StoreContext] loadCashierShiftData orders error:', ordersRes.error);
+      }
+
+      if (!expensesRes.error && Array.isArray(expensesRes.data)) {
+        setExpenses((prevLocal) => {
+          const mergedMap = new Map<string, Expense>();
+          for (const re of expensesRes.data!) mergedMap.set(re.id, re);
+          for (const le of prevLocal) {
+            if (!mergedMap.has(le.id) && le.id.startsWith('exp-local-')) {
+              mergedMap.set(le.id, le);
+            }
+          }
+          return Array.from(mergedMap.values()).sort(
+            (a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
+          );
+        });
+      } else if (expensesRes.error) {
+        console.error('[StoreContext] loadCashierShiftData expenses error:', expensesRes.error);
+      }
+    } catch (err) {
+      console.error('[StoreContext] Exception in loadCashierShiftData:', err);
+    }
+  }, [mergeFetchedOrders, updateOrdersState]);
+
+  // Scoped Owner Dashboard Period Loader (created_at Cairo range + .range() pagination)
+  const loadOwnerPeriodData = useCallback(
+    async (period: 'daily' | 'monthly' | 'yearly') => {
+      ownerPeriodRef.current = period;
+      if (!supabase) return;
+      const client = supabase;
+      try {
+        const bounds = getCairoPeriodBoundsIso(period);
+        const [ordersRes, expensesRes] = await Promise.all([
+          cachedSupabaseQuery<Order[]>(
+            `orders_owner_${period}`,
+            async () => fetchPaginatedOwnerPeriodOrders(client, period),
+            { table: 'orders', forceRefresh: true }
+          ),
+          cachedSupabaseQuery<Expense[]>(
+            `expenses_owner_${period}`,
+            async () => fetchPaginatedExpenses(client, bounds),
+            { table: 'expenses', forceRefresh: true }
+          ),
+        ]);
+
+        if (ownerPeriodRef.current !== period) return;
+
+        if (!ordersRes.error && Array.isArray(ordersRes.data)) {
+          for (const ro of ordersRes.data) {
+            soundPlayedOrderIdsRef.current.add(ro.id);
+          }
+          updateOrdersState(
+            (prevLocal) => mergeFetchedOrders(prevLocal, ordersRes.data!, false),
+            `loadOwnerPeriodData:${period}`
+          );
+        } else if (ordersRes.error) {
+          console.error('[StoreContext] loadOwnerPeriodData orders error:', ordersRes.error);
+        }
+
+        if (!expensesRes.error && Array.isArray(expensesRes.data)) {
+          setExpenses((prevLocal) => {
+            const mergedMap = new Map<string, Expense>();
+            for (const re of expensesRes.data!) mergedMap.set(re.id, re);
+            for (const le of prevLocal) {
+              if (!mergedMap.has(le.id) && le.id.startsWith('exp-local-')) {
+                mergedMap.set(le.id, le);
+              }
+            }
+            return Array.from(mergedMap.values()).sort(
+              (a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
+            );
+          });
+        } else if (expensesRes.error) {
+          console.error('[StoreContext] loadOwnerPeriodData expenses error:', expensesRes.error);
+        }
+      } catch (err) {
+        console.error('[StoreContext] Exception in loadOwnerPeriodData:', err);
+      }
+    },
+    [mergeFetchedOrders, updateOrdersState]
+  );
+
+  // Full-month preview for Owner Export confirmation modal (independent of active periodFilter)
+  const getMonthlyExportPreview = useCallback(async () => {
+    const nowMs = Date.now();
+    const cutoffIso = new Date(nowMs).toISOString();
+    const { startIso: startOfMonthIso, endIso: endOfMonthIso } = getCairoMonthBoundsIso(nowMs);
+    const queryEndIso =
+      new Date(endOfMonthIso).getTime() < nowMs ? endOfMonthIso : cutoffIso;
+
+    if (!supabase) {
+      const monthOrders = orders.filter(
+        (o) => !o.is_monthly_archived && isSameCairoMonth(o.created_at, nowMs)
+      );
+      const activeExp = expenses.filter((e) => !e.is_archived);
+      return {
+        totalOrders: monthOrders.length,
+        totalRevenue: roundMoney(
+          monthOrders.reduce((sum, o) => sum + (o.status !== 'cancelled' ? o.total : 0), 0)
+        ),
+        totalExpensesCount: activeExp.length,
+        totalExpensesAmount: roundMoney(
+          activeExp.reduce((sum, e) => sum + (Number(e.amount) || 0), 0)
+        ),
+      };
+    }
+
+    const [ordersRes, expensesRes] = await Promise.all([
+      fetchPaginatedMonthlyExportOrders(supabase, startOfMonthIso, queryEndIso),
+      fetchPaginatedExpenses(supabase, { lteIso: queryEndIso }),
+    ]);
+
+    if (ordersRes.error) {
+      throw new Error(`تعذر تحميل معاينة الطلبات: ${ordersRes.error.message || ordersRes.error}`);
+    }
+    if (expensesRes.error) {
+      throw new Error(`تعذر تحميل معاينة المصروفات: ${expensesRes.error.message || expensesRes.error}`);
+    }
+
+    const dbOrders = ordersRes.data || [];
+    const dbExpenses = expensesRes.data || [];
+
+    return {
+      totalOrders: dbOrders.length,
+      totalRevenue: roundMoney(
+        dbOrders.reduce(
+          (sum: number, o: any) => sum + (o.status !== 'cancelled' ? roundMoney(o.total) : 0),
+          0
+        )
+      ),
+      totalExpensesCount: dbExpenses.length,
+      totalExpensesAmount: roundMoney(
+        dbExpenses.reduce((sum, e) => sum + (Number(e.amount) || 0), 0)
+      ),
+    };
+  }, [orders, expenses]);
+
+  const currentShiftId = `shift-${getCairoDateKey(new Date())}`;
 
   const endShiftAndReconcile = async (
     cashierReportedCash: number,
     cashierName: string,
     notes?: string
   ): Promise<ShiftReport> => {
-    const now = new Date();
-    // Local start of today (midnight) to end of today (23:59:59.999)
-    const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
-    const endOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999);
-    const startOfTodayIso = startOfToday.toISOString();
-    const endOfTodayIso = endOfToday.toISOString();
+    const validatedCash = parseValidAmount(cashierReportedCash, { min: 0, max: MAX_SHIFT_CASH_AMOUNT });
+    if (!validatedCash.ok) {
+      throw new Error(language === 'ar' ? 'قيمة النقدية المدخلة غير صالحة' : 'Invalid counted cash amount');
+    }
 
-    // 1. Find all orders where created_at falls within TODAY'S calendar date (from local midnight to midnight)
-    const todayOrders = orders.filter((o) => {
-      const d = new Date(o.created_at);
-      return d >= startOfToday && d <= endOfToday;
+    // Capture exact action timestamp & explicit IDs BEFORE any async operation
+    const actionStartMs = Date.now();
+    const actionEndIso = new Date(actionStartMs).toISOString();
+    const { startIso: startOfCairoTodayIso } = getCairoDayBoundsIso(actionStartMs);
+    const closingCashier = cashierName.trim() || currentUser?.name || 'Cashier';
+
+    // Capture ONLY unarchived Cairo-today orders created <= actionStartMs belonging to this closing cashier
+    // Orders created during/after the click, by other staff, or from public storefront are never touched.
+    const targetOrders = orders.filter((o) => {
+      if (o.is_archived || o.is_monthly_archived) return false;
+      if (!isSameCairoDay(o.created_at, actionStartMs)) return false;
+      if (new Date(o.created_at).getTime() > actionStartMs) return false;
+      return (o.staff_name || '').trim() === closingCashier;
     });
-    const todayOrderIds = todayOrders.map((o) => o.id);
+    const targetOrderIds = targetOrders.map((o) => o.id);
+    const targetOrderIdSet = new Set(targetOrderIds);
 
-    // Today's unarchived expenses for this shift
-    const shiftExpenseIds = dailyExpenses.map((e) => e.id);
+    // Capture ONLY unarchived Cairo-today expenses created <= actionStartMs belonging to this closing cashier
+    const targetExpenses = expenses.filter((e) => {
+      if (e.is_archived) return false;
+      if (!isSameCairoDay(e.created_at, actionStartMs)) return false;
+      if (new Date(e.created_at).getTime() > actionStartMs) return false;
+      const expStaff = (e.staff_name || e.cashier_name || '').trim();
+      return expStaff === closingCashier;
+    });
+    const targetExpenseIds = targetExpenses.map((e) => e.id);
+    const targetExpenseIdSet = new Set(targetExpenseIds);
 
-    // 2. Shift orders: currently non-cancelled orders of today (preferring active ones)
-    const shiftOrders = todayOrders.filter((o) => o.status !== 'cancelled' && !o.is_archived);
-    const effectiveShiftOrders = shiftOrders.length > 0 ? shiftOrders : todayOrders.filter((o) => o.status !== 'cancelled');
+    const validShiftOrders = targetOrders.filter((o) => o.status !== 'cancelled');
 
-    const totalSales = effectiveShiftOrders.reduce((sum, o) => sum + o.total, 0);
-    const cashSales = effectiveShiftOrders
-      .filter((o) => o.payment_method === 'cod')
-      .reduce((sum, o) => sum + o.total, 0);
-    const digitalSales = effectiveShiftOrders
-      .filter((o) => o.payment_method === 'instapay_wallet')
-      .reduce((sum, o) => sum + o.total, 0);
+    const totalSales = roundMoney(validShiftOrders.reduce((sum, o) => sum + o.total, 0));
+    const cashSales = roundMoney(
+      validShiftOrders
+        .filter((o) => o.payment_method === 'cod')
+        .reduce((sum, o) => sum + o.total, 0)
+    );
+    const digitalSales = roundMoney(
+      validShiftOrders
+        .filter((o) => o.payment_method === 'instapay_wallet')
+        .reduce((sum, o) => sum + o.total, 0)
+    );
 
-    const expensesTotal = dailyExpenses.reduce((sum, e) => sum + (Number(e.amount) || 0), 0);
+    const expensesTotal = roundMoney(
+      targetExpenses.reduce((sum, e) => sum + (Number(e.amount) || 0), 0)
+    );
 
-    // Expected cash in drawer = Cash Orders - Cash Expenses (Digital payments do NOT enter physical drawer!)
-    const systemExpectedCash = Math.max(0, cashSales - expensesTotal);
-    const discrepancy = cashierReportedCash - systemExpectedCash;
+    const systemExpectedCash = roundMoney(Math.max(0, cashSales - expensesTotal));
+    const discrepancy = roundMoney(validatedCash.value - systemExpectedCash);
 
+    const cairoKeyShort = getCairoDateKey(actionStartMs).slice(5).replace('-', '');
     const report: ShiftReport = {
-      id: `rep-${Date.now()}`,
-      shift_number: `SHIFT-${new Date().toISOString().slice(5, 10).replace('-', '')}-${Math.floor(100 + Math.random() * 900)}`,
-      cashier_name: cashierName,
-      start_time: startOfToday.toISOString(),
-      end_time: new Date().toISOString(),
-      total_orders_count: effectiveShiftOrders.length,
+      id: generateUuid(),
+      shift_number: `SHIFT-${cairoKeyShort}-${Math.floor(100 + Math.random() * 900)}`,
+      cashier_name: closingCashier,
+      start_time: startOfCairoTodayIso,
+      end_time: actionEndIso,
+      total_orders_count: validShiftOrders.length,
       total_sales: totalSales,
       cash_sales: cashSales,
       digital_sales: digitalSales,
       expenses_total: expensesTotal,
       system_expected_cash: systemExpectedCash,
-      cashier_reported_cash: cashierReportedCash,
+      cashier_reported_cash: validatedCash.value,
       discrepancy,
       notes,
-      created_at: new Date().toISOString(),
+      created_at: actionEndIso,
     };
 
-    // Save shift report locally
+    // Save shift report to Supabase FIRST before archiving orders/expenses
+    if (supabase) {
+      const isUuid =
+        currentUser?.id &&
+        /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(currentUser.id);
+      const { error: repErr } = await supabase.from('shift_reports').insert({
+        id: report.id,
+        shift_number: report.shift_number,
+        cashier_id: isUuid ? currentUser.id : null,
+        cashier_name: report.cashier_name,
+        start_time: report.start_time,
+        end_time: report.end_time,
+        total_orders_count: report.total_orders_count,
+        total_sales: report.total_sales,
+        cash_sales: report.cash_sales,
+        digital_sales: report.digital_sales,
+        expenses_total: report.expenses_total,
+        system_expected_cash: report.system_expected_cash,
+        cashier_reported_cash: report.cashier_reported_cash,
+        discrepancy: report.discrepancy,
+        notes: report.notes || null,
+        created_at: report.created_at,
+      });
+
+      if (repErr) {
+        console.error('[StoreContext] Failed inserting shift report into Supabase:', repErr);
+        showToast(
+          language === 'ar'
+            ? `فشل حفظ تقرير الوردية: ${repErr.message}`
+            : `Failed to save shift report: ${repErr.message}`,
+          'error'
+        );
+        throw repErr;
+      }
+
+      // Archive ONLY pre-captured explicit order IDs in chunks
+      for (const idChunk of chunkArray(targetOrderIds, 150)) {
+        const { error: ordArchErr } = await supabase
+          .from('orders')
+          .update({ is_archived: true, shift_id: report.id })
+          .in('id', idChunk);
+        if (ordArchErr) {
+          console.error('[StoreContext] Failed archiving shift orders by IDs:', ordArchErr);
+          throw ordArchErr;
+        }
+      }
+
+      // Archive ONLY pre-captured explicit expense IDs in chunks
+      for (const idChunk of chunkArray(targetExpenseIds, 150)) {
+        const { error: expArchErr } = await supabase
+          .from('expenses')
+          .update({ is_archived: true, shift_id: report.id })
+          .in('id', idChunk);
+        if (expArchErr) {
+          console.error('[StoreContext] Failed archiving shift expenses by IDs:', expArchErr);
+          throw expArchErr;
+        }
+      }
+    }
+
     setShiftReports((prev) => [report, ...prev]);
     invalidateCache('shift_reports');
 
-    // Save shift report to Supabase
-    if (supabase) {
-      try {
-        const isUuid = currentUser?.id && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(currentUser.id);
-        const { error: repErr } = await supabase.from('shift_reports').insert({
-          id: report.id,
-          shift_number: report.shift_number,
-          cashier_id: isUuid ? currentUser.id : null,
-          cashier_name: report.cashier_name,
-          start_time: report.start_time,
-          end_time: report.end_time,
-          total_orders_count: report.total_orders_count,
-          total_sales: report.total_sales,
-          cash_sales: report.cash_sales,
-          digital_sales: report.digital_sales,
-          expenses_total: report.expenses_total,
-          system_expected_cash: report.system_expected_cash,
-          cashier_reported_cash: report.cashier_reported_cash,
-          discrepancy: report.discrepancy,
-          notes: report.notes || null,
-          created_at: report.created_at,
-        });
-        if (repErr) {
-          console.warn('[StoreContext] Could not insert shift report into Supabase:', repErr);
-        }
-      } catch (err) {
-        console.warn('[StoreContext] Exception inserting shift report into Supabase:', err);
-      }
+    // Update local state strictly for the captured ID sets only
+    if (targetOrderIdSet.size > 0) {
+      updateOrdersState(
+        (prev) =>
+          prev.map((o) =>
+            targetOrderIdSet.has(o.id) ? { ...o, is_archived: true, shift_id: report.id } : o
+          ),
+        'endShiftAndReconcile:archiveCapturedOrders'
+      );
+      invalidateCache('orders');
     }
 
-    // 3. Soft-archive today's orders in Supabase (SET is_archived = true)
-    if (supabase) {
-      try {
-        const { error: updateByDateErr } = await supabase
-          .from('orders')
-          .update({ is_archived: true })
-          .gte('created_at', startOfTodayIso)
-          .lte('created_at', endOfTodayIso);
-
-        if (updateByDateErr) {
-          console.warn('[StoreContext] Update orders is_archived by date error, falling back to IDs:', updateByDateErr);
-          if (todayOrderIds.length > 0) {
-            await supabase.from('orders').update({ is_archived: true }).in('id', todayOrderIds);
-          }
-        }
-      } catch (err) {
-        console.error('[StoreContext] Exception updating is_archived on Supabase orders:', err);
-      }
-
-      // 3b. Soft-archive today's shift expenses in Supabase (SET is_archived = true)
-      try {
-        const { error: expArchiveErr } = await supabase
-          .from('expenses')
-          .update({ is_archived: true })
-          .gte('created_at', startOfTodayIso)
-          .lte('created_at', endOfTodayIso)
-          .or('is_archived.eq.false,is_archived.is.null');
-
-        if (expArchiveErr && shiftExpenseIds.length > 0) {
-          await supabase
-            .from('expenses')
-            .update({ is_archived: true })
-            .in('id', shiftExpenseIds);
-        }
-      } catch (err) {
-        console.error('[StoreContext] Exception updating is_archived on Supabase expenses:', err);
-      }
+    if (targetExpenseIdSet.size > 0) {
+      setExpenses((prev) =>
+        prev.map((exp) =>
+          targetExpenseIdSet.has(exp.id) ? { ...exp, is_archived: true, shift_id: report.id } : exp
+        )
+      );
+      invalidateCache('expenses');
     }
 
-    // 4. Update local orders & expenses state: set is_archived = true for today's shift records
-    setOrders((prev) =>
-      prev.map((o) => {
-        const d = new Date(o.created_at);
-        if (d >= startOfToday && d <= endOfToday) {
-          return { ...o, is_archived: true };
-        }
-        return o;
-      })
-    );
-    invalidateCache('orders');
-
-    setExpenses((prev) =>
-      prev.map((exp) => {
-        const d = new Date(exp.created_at);
-        if ((d >= startOfToday && d <= endOfToday) || shiftExpenseIds.includes(exp.id)) {
-          return { ...exp, is_archived: true };
-        }
-        return exp;
-      })
-    );
-    invalidateCache('expenses');
-
-    // 5. Update last shift reset timestamp
-    const nowIso = new Date().toISOString();
-    setLastShiftReset(nowIso);
-    localStorage.setItem(STORAGE_KEYS.SHIFT_RESET_TIMESTAMP, nowIso);
+    setLastShiftReset(actionEndIso);
+    localStorage.setItem(STORAGE_KEYS.SHIFT_RESET_TIMESTAMP, actionEndIso);
 
     showToast(
       language === 'ar'
-        ? `تم إنهاء الوردية وأرشفة طلبات ومصروفات اليوم بنجاح. الفارق: ${discrepancy >= 0 ? `+${discrepancy}` : discrepancy} ج.م`
-        : `Shift ended & today's orders/expenses archived. Discrepancy: ${discrepancy >= 0 ? `+${discrepancy}` : discrepancy} EGP`,
+        ? `تم إنهاء الوردية (${closingCashier}) وأرشفة ${targetOrderIds.length} طلب و ${targetExpenseIds.length} مصروف. الفارق: ${discrepancy >= 0 ? `+${discrepancy}` : discrepancy} ج.م`
+        : `Shift ended (${closingCashier}): ${targetOrderIds.length} orders & ${targetExpenseIds.length} expenses archived. Discrepancy: ${discrepancy >= 0 ? `+${discrepancy}` : discrepancy} EGP`,
       discrepancy === 0 ? 'success' : discrepancy > 0 ? 'info' : 'warning'
     );
 
     return report;
   };
 
-  // 8. Owner: Export & Reset Monthly Data (Multi-Sheet .xlsx; Orders reset & Expenses archived)
+  // 8. Owner: Export & Archive Monthly Data (Multi-Sheet .xlsx; full .range() pagination; strict Arabic error abort)
   const exportAndResetMonthlyData = async (): Promise<{
     bestSeller: Product | null;
     totalOrders: number;
@@ -2275,127 +3229,98 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     totalExpensesCount: number;
     totalExpensesAmount: number;
   }> => {
-    const now = new Date();
-    // 1. Current calendar month bounds for Orders (local midnight 1st of month to end of month 23:59:59.999)
-    const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1, 0, 0, 0, 0);
-    const endOfMonth = new Date(now.getFullYear(), now.getMonth() + 1, 0, 23, 59, 59, 999);
-    const startOfMonthIso = startOfMonth.toISOString();
-    const endOfMonthIso = endOfMonth.toISOString();
-    const monthStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+    const actionStartMs = Date.now();
+    const cutoffIso = new Date(actionStartMs).toISOString();
+    const { monthKey: monthStr, startIso: startOfMonthIso, endIso: endOfMonthIso } =
+      getCairoMonthBoundsIso(actionStartMs);
+    const queryEndIso =
+      new Date(endOfMonthIso).getTime() < actionStartMs ? endOfMonthIso : cutoffIso;
 
-    // 2. Query current-month orders AND ALL non-archived expenses (across ALL dates) from Supabase
     let monthOrders: Order[] = [];
-    let targetOrderIds: string[] = [];
     let monthItems: any[] = [];
     let allUnarchivedExpenses: Expense[] = [];
-    let targetExpenseIds: string[] = [];
-    let fetchedRemoteOrdersOk = false;
-    let fetchedRemoteExpensesOk = false;
+    let monthShifts: ShiftReport[] = [];
 
     if (supabase) {
       try {
-        const { data: dbOrders, error: ordErr } = await supabase
-          .from('orders')
-          .select('*')
-          .gte('created_at', startOfMonthIso)
-          .lte('created_at', endOfMonthIso)
-          .order('created_at', { ascending: false });
+        // Page 1..N of orders for this month (excluding already monthly-archived rows)
+        const { data: dbOrders, error: ordErr } = await fetchPaginatedMonthlyExportOrders(
+          supabase,
+          startOfMonthIso,
+          queryEndIso
+        );
 
-        if (ordErr) {
-          throw new Error(`Failed loading orders for export: ${ordErr.message}`);
+        if (ordErr || !Array.isArray(dbOrders)) {
+          throw new Error(
+            `تعذر تحميل صفحة الطلبات للتصدير: ${ordErr?.message || 'استجابة غير صالحة'}`
+          );
         }
 
-        if (Array.isArray(dbOrders)) {
-          fetchedRemoteOrdersOk = true;
-          targetOrderIds = dbOrders.map((o) => o.id);
-          if (targetOrderIds.length > 0) {
-            const { data: dbItems, error: itemsErr } = await supabase
-              .from('order_items')
-              .select('*')
-              .in('order_id', targetOrderIds);
-            if (itemsErr) {
-              throw new Error(`Failed loading order items for export: ${itemsErr.message}`);
-            }
-            monthItems = dbItems || [];
+        const fetchedOrderIds = dbOrders.map((o: any) => String(o.id));
+        if (fetchedOrderIds.length > 0) {
+          const { items: dbItems, error: itemsErr } = await fetchOrderItemsForOrderIds(
+            supabase,
+            fetchedOrderIds
+          );
+          if (itemsErr || !Array.isArray(dbItems)) {
+            throw new Error(
+              `تعذر تحميل صفحة أصناف الطلبات للتصدير: ${itemsErr?.message || 'استجابة غير صالحة'}`
+            );
           }
-
-          monthOrders = dbOrders.map((ord: any) => {
-            const items = monthItems
-              .filter((item) => item.order_id === ord.id)
-              .map((item) => ({
-                product_id: item.product_id || '',
-                product_name_en: item.product_name_en,
-                product_name_ar: item.product_name_ar,
-                quantity: item.quantity,
-                unit_price: Number(item.unit_price),
-                total_price: Number(item.total_price),
-                image: item.image,
-                variant_id: item.variant_id || undefined,
-                variant_label: item.variant_label || undefined,
-              }));
-
-            return {
-              id: ord.id,
-              order_number: ord.order_number,
-              order_type: ord.order_type,
-              customer_name: ord.customer_name,
-              customer_phone: ord.customer_phone,
-              staff_name: ord.staff_name || undefined,
-              table_number: ord.table_number || undefined,
-              delivery_address: ord.delivery_address || undefined,
-              pickup_time: ord.pickup_time || undefined,
-              notes: ord.notes || undefined,
-              payment_method: ord.payment_method,
-              transfer_from_phone: ord.transfer_from_phone || undefined,
-              amount_transferred: ord.amount_transferred ? Number(ord.amount_transferred) : undefined,
-              items,
-              subtotal: Number(ord.subtotal),
-              delivery_fee: Number(ord.delivery_fee || 0),
-              discount_total: Number(ord.discount_total || 0),
-              total: Number(ord.total),
-              status: ord.status,
-              created_at: ord.created_at,
-              shift_id: ord.shift_id || undefined,
-              is_archived: Boolean(ord.is_archived),
-            };
-          });
+          monthItems = dbItems;
         }
 
-        // Fetch ALL non-archived expenses across ALL dates (including older accumulated rows)
-        const { data: dbExpenses, error: expErr } = await supabase
-          .from('expenses')
-          .select('*')
-          .or('is_archived.eq.false,is_archived.is.null')
-          .order('created_at', { ascending: false });
+        monthOrders = assembleOrders(dbOrders, monthItems);
 
-        if (expErr) {
-          throw new Error(`Failed loading expenses for export: ${expErr.message}`);
+        const orderMap = new Map(
+          monthOrders.map((o) => [o.id, { number: o.order_number, date: o.created_at }])
+        );
+        monthItems = monthItems.map((item) => ({
+          ...item,
+          order_number: orderMap.get(String(item.order_id))?.number || item.order_id,
+          order_date: orderMap.get(String(item.order_id))?.date || '',
+        }));
+
+        // Page 1..N of ALL unarchived expenses up to actionStartMs
+        const { data: dbExpenses, error: expErr } = await fetchPaginatedExpenses(supabase, {
+          lteIso: queryEndIso,
+        });
+
+        if (expErr || !Array.isArray(dbExpenses)) {
+          throw new Error(
+            `تعذر تحميل صفحة المصروفات للتصدير: ${expErr?.message || 'استجابة غير صالحة'}`
+          );
         }
 
-        if (Array.isArray(dbExpenses)) {
-          fetchedRemoteExpensesOk = true;
-          allUnarchivedExpenses = dbExpenses.map(normalizeExpenseRow);
-          targetExpenseIds = allUnarchivedExpenses.map((e) => e.id);
+        allUnarchivedExpenses = dbExpenses;
+
+        // Page 1..N of shift_reports for this Cairo month
+        const { data: dbShifts, error: shiftsErr } = await fetchPaginatedShiftReports(supabase, {
+          startIso: startOfMonthIso,
+          endIso: queryEndIso,
+        });
+
+        if (shiftsErr || !Array.isArray(dbShifts)) {
+          throw new Error(
+            `تعذر تحميل صفحة تقارير الورديات للتصدير: ${shiftsErr?.message || 'استجابة غير صالحة'}`
+          );
         }
+
+        monthShifts = dbShifts;
       } catch (fetchErr: any) {
         console.error('[StoreContext] Export query failed before building Excel:', fetchErr);
         showToast(
-          language === 'ar'
-            ? `تعذر جلب البيانات للتصدير، لم يتم مسح أو أرشفة أي بيانات: ${fetchErr?.message || fetchErr}`
-            : `Failed to fetch export data; nothing was reset: ${fetchErr?.message || fetchErr}`,
+          `فشل التصدير ولم يتم أرشفة أي بيانات: ${fetchErr?.message || fetchErr}`,
           'error'
         );
         throw fetchErr;
       }
-    }
-
-    // Offline / local fallback when Supabase client is not active
-    if (!fetchedRemoteOrdersOk) {
+    } else {
       monthOrders = orders.filter((o) => {
-        const d = new Date(o.created_at);
-        return d >= startOfMonth && d <= endOfMonth;
+        if (o.is_monthly_archived) return false;
+        if (!isSameCairoMonth(o.created_at, actionStartMs)) return false;
+        return new Date(o.created_at).getTime() <= actionStartMs;
       });
-      targetOrderIds = monthOrders.map((o) => o.id);
       monthItems = monthOrders.flatMap((o) =>
         o.items.map((i) => ({
           ...i,
@@ -2404,21 +3329,15 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           order_date: o.created_at,
         }))
       );
-    } else {
-      const orderMap = new Map(monthOrders.map((o) => [o.id, { number: o.order_number, date: o.created_at }]));
-      monthItems = monthItems.map((item) => ({
-        ...item,
-        order_number: orderMap.get(item.order_id)?.number || item.order_id,
-        order_date: orderMap.get(item.order_id)?.date || '',
-      }));
+      allUnarchivedExpenses = expenses.filter(
+        (e) => !e.is_archived && new Date(e.created_at).getTime() <= actionStartMs
+      );
+      monthShifts = shiftReports.filter((sr) =>
+        isSameCairoMonth(sr.created_at || sr.end_time, actionStartMs)
+      );
     }
 
-    if (!fetchedRemoteExpensesOk) {
-      allUnarchivedExpenses = expenses.filter((e) => !e.is_archived);
-      targetExpenseIds = allUnarchivedExpenses.map((e) => e.id);
-    }
-
-    // 3. Compute best seller & financial metrics
+    // Compute best seller & financial metrics with roundMoney
     const productSalesMap: Record<string, { product: Product; count: number; revenue: number }> = {};
     monthOrders.forEach((order) => {
       if (order.status === 'cancelled') return;
@@ -2429,7 +3348,9 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         }
         if (productSalesMap[item.product_id]) {
           productSalesMap[item.product_id].count += item.quantity;
-          productSalesMap[item.product_id].revenue += item.total_price;
+          productSalesMap[item.product_id].revenue = roundMoney(
+            productSalesMap[item.product_id].revenue + item.total_price
+          );
         }
       });
     });
@@ -2443,71 +3364,93 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       }
     });
 
-    const totalSales = monthOrders.reduce((sum, o) => sum + (o.status !== 'cancelled' ? o.total : 0), 0);
-    const totalExpensesAmount = allUnarchivedExpenses.reduce((sum, e) => sum + (Number(e.amount) || 0), 0);
+    const totalSales = roundMoney(
+      monthOrders.reduce((sum, o) => sum + (o.status !== 'cancelled' ? o.total : 0), 0)
+    );
+    const totalExpensesAmount = roundMoney(
+      allUnarchivedExpenses.reduce((sum, e) => sum + (Number(e.amount) || 0), 0)
+    );
 
-    const monthShifts = shiftReports.filter((sr) => {
-      const d = new Date(sr.created_at || sr.end_time);
-      return d >= startOfMonth && d <= endOfMonth;
-    });
+    // Track ONLY the exact IDs actually written into the Excel workbook
+    const writtenOrderIds: string[] = [];
+    const writtenExpenseIds: string[] = [];
 
-    // 4. Build Multi-Sheet Excel (.xlsx) and trigger download FIRST before resetting anything
+    // Build Multi-Sheet Excel (.xlsx) with Formula-Injection Sanitization FIRST
     try {
       const wb = XLSX.utils.book_new();
 
-      // Sheet 1: Orders
-      const ordersSheetData = monthOrders.map((o) => ({
-        'Order #': o.order_number,
-        'Date & Time': new Date(o.created_at).toLocaleString(),
-        'Staff / Cashier': o.staff_name || 'N/A',
-        'Type': o.order_type,
-        'Customer Name': o.customer_name,
-        'Customer Phone': o.customer_phone,
-        'Table / Address': o.table_number ? `Table #${o.table_number}` : (o.delivery_address || 'Pickup'),
-        'Payment Method': o.payment_method === 'cod' ? 'Cash on Delivery' : 'InstaPay / Wallet',
-        'Sender Phone': o.transfer_from_phone || '',
-        'Transferred Amount': o.amount_transferred || '',
-        'Subtotal (EGP)': o.subtotal,
-        'Delivery Fee (EGP)': o.delivery_fee,
-        'Discount (EGP)': o.discount_total,
-        'Total (EGP)': o.total,
-        'Status': o.status,
-        'Archived by Cashier': o.is_archived ? 'Yes' : 'No',
-        'Notes': o.notes || '',
-      }));
+      const ordersSheetData: Record<string, string | number>[] = [];
+      for (const o of monthOrders) {
+        ordersSheetData.push({
+          'Order #': sanitizeExcelCell(o.order_number),
+          'Date & Time': sanitizeExcelCell(new Date(o.created_at).toLocaleString()),
+          'Staff / Cashier': sanitizeExcelCell(o.staff_name || 'N/A'),
+          'Type': sanitizeExcelCell(o.order_type),
+          'Customer Name': sanitizeExcelCell(o.customer_name),
+          'Customer Phone': sanitizeExcelCell(o.customer_phone),
+          'Table / Address': sanitizeExcelCell(
+            o.table_number ? `Table #${o.table_number}` : o.delivery_address || 'Pickup'
+          ),
+          'Payment Method': o.payment_method === 'cod' ? 'Cash on Delivery' : 'InstaPay / Wallet',
+          'Sender Phone': sanitizeExcelCell(o.transfer_from_phone || ''),
+          'Transferred Amount': o.amount_transferred ?? '',
+          'Subtotal (EGP)': roundMoney(o.subtotal),
+          'Delivery Fee (EGP)': roundMoney(o.delivery_fee),
+          'Discount (EGP)': roundMoney(o.discount_total),
+          'Total (EGP)': roundMoney(o.total),
+          'Status': sanitizeExcelCell(o.status),
+          'Archived by Cashier': o.is_archived ? 'Yes' : 'No',
+          'Notes': sanitizeExcelCell(o.notes || ''),
+        });
+        writtenOrderIds.push(o.id);
+      }
       const ordersWs = XLSX.utils.json_to_sheet(
         ordersSheetData.length > 0 ? ordersSheetData : [{ Message: 'No orders recorded for this month' }]
       );
       XLSX.utils.book_append_sheet(wb, ordersWs, 'Orders');
 
-      // Sheet 2: Order Items
+      const orderLookup = new Map(monthOrders.map((o) => [o.id, o]));
       const itemsSheetData = monthItems.map((item) => {
         let addonsStr = 'None';
         if (Array.isArray(item.selected_addons) && item.selected_addons.length > 0) {
-          addonsStr = item.selected_addons.map((a: any) => `${a.name_en || a.name || ''} (+${a.price} EGP)`).join(', ');
-        } else if (typeof item.selected_addons === 'string') {
+          addonsStr = item.selected_addons
+            .map((a: any) => `${a.name_en || a.name || ''} (+${a.price} EGP)`)
+            .join(', ');
+        } else if (typeof item.selected_addons === 'string' && item.selected_addons.trim()) {
           try {
             const parsed = JSON.parse(item.selected_addons);
             if (Array.isArray(parsed) && parsed.length > 0) {
-              addonsStr = parsed.map((a: any) => `${a.name_en || a.name || ''} (+${a.price} EGP)`).join(', ');
+              addonsStr = parsed
+                .map((a: any) => `${a.name_en || a.name || ''} (+${a.price} EGP)`)
+                .join(', ');
             }
-          } catch {}
+          } catch (err) {
+            console.warn('[StoreContext] Failed parsing item addons for Excel:', err);
+          }
         }
 
-        const ord = monthOrders.find((o) => o.id === item.order_id);
+        const ord = item.order_id ? orderLookup.get(String(item.order_id)) : undefined;
 
         return {
-          'Order #': item.order_number || ord?.order_number || '',
-          'Order Date': item.order_date ? new Date(item.order_date).toLocaleString() : (ord ? new Date(ord.created_at).toLocaleString() : ''),
-          'Product Name (EN)': item.product_name_en,
-          'Product Name (AR)': item.product_name_ar,
-          'Variant / Size': item.variant_label || '',
-          'Quantity': item.quantity,
-          'Base Unit Price (EGP)': (Number(item.unit_price) - (Number(item.addon_total) || 0)),
-          'Add-ons Selected': addonsStr,
-          'Add-ons Extra Cost (EGP)': Number(item.addon_total) || 0,
-          'Final Unit Price (EGP)': Number(item.unit_price),
-          'Total Price (EGP)': Number(item.total_price),
+          'Order #': sanitizeExcelCell(item.order_number || ord?.order_number || ''),
+          'Order Date': sanitizeExcelCell(
+            item.order_date
+              ? new Date(item.order_date).toLocaleString()
+              : ord
+              ? new Date(ord.created_at).toLocaleString()
+              : ''
+          ),
+          'Product Name (EN)': sanitizeExcelCell(item.product_name_en),
+          'Product Name (AR)': sanitizeExcelCell(item.product_name_ar),
+          'Variant / Size': sanitizeExcelCell(item.variant_label || ''),
+          'Quantity': Number(item.quantity) || 0,
+          'Base Unit Price (EGP)': roundMoney(
+            Number(item.unit_price) - (Number(item.addon_total) || 0)
+          ),
+          'Add-ons Selected': sanitizeExcelCell(addonsStr),
+          'Add-ons Extra Cost (EGP)': roundMoney(item.addon_total),
+          'Final Unit Price (EGP)': roundMoney(item.unit_price),
+          'Total Price (EGP)': roundMoney(item.total_price),
         };
       });
       const itemsWs = XLSX.utils.json_to_sheet(
@@ -2515,52 +3458,53 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       );
       XLSX.utils.book_append_sheet(wb, itemsWs, 'Order Items');
 
-      // Sheet 3: Shifts Audit
       const shiftsSheetData = monthShifts.map((sr) => ({
-        'Shift #': sr.shift_number,
-        'Cashier Name': sr.cashier_name,
-        'Start Time': new Date(sr.start_time).toLocaleString(),
-        'End Time': new Date(sr.end_time).toLocaleString(),
+        'Shift #': sanitizeExcelCell(sr.shift_number),
+        'Cashier Name': sanitizeExcelCell(sr.cashier_name),
+        'Start Time': sanitizeExcelCell(new Date(sr.start_time).toLocaleString()),
+        'End Time': sanitizeExcelCell(new Date(sr.end_time).toLocaleString()),
         'Orders Count': sr.total_orders_count,
-        'Total Sales (EGP)': sr.total_sales,
-        'Cash Sales (EGP)': sr.cash_sales,
-        'Digital Sales (EGP)': sr.digital_sales,
-        'Expenses Total (EGP)': sr.expenses_total,
-        'System Expected Cash (EGP)': sr.system_expected_cash,
-        'Cashier Reported Cash (EGP)': sr.cashier_reported_cash,
-        'Discrepancy (EGP)': sr.discrepancy,
-        'Notes': sr.notes || '',
+        'Total Sales (EGP)': roundMoney(sr.total_sales),
+        'Cash Sales (EGP)': roundMoney(sr.cash_sales),
+        'Digital Sales (EGP)': roundMoney(sr.digital_sales),
+        'Expenses Total (EGP)': roundMoney(sr.expenses_total),
+        'System Expected Cash (EGP)': roundMoney(sr.system_expected_cash),
+        'Cashier Reported Cash (EGP)': roundMoney(sr.cashier_reported_cash),
+        'Discrepancy (EGP)': roundMoney(sr.discrepancy),
+        'Notes': sanitizeExcelCell(sr.notes || ''),
       }));
       const shiftsWs = XLSX.utils.json_to_sheet(
         shiftsSheetData.length > 0 ? shiftsSheetData : [{ Message: 'No shifts recorded for this month' }]
       );
       XLSX.utils.book_append_sheet(wb, shiftsWs, 'Shifts Audit');
 
-      // Sheet 4: Expenses (المصروفات) — ALL non-archived expenses across all dates
-      const expensesSheetData = allUnarchivedExpenses.map((exp) => {
+      const expensesSheetData: Record<string, string | number>[] = [];
+      for (const exp of allUnarchivedExpenses) {
         const d = new Date(exp.created_at);
-        return {
-          'التاريخ': d.toLocaleDateString('ar-EG'),
-          'الوقت': d.toLocaleTimeString('ar-EG', { hour: '2-digit', minute: '2-digit' }),
-          'البيان / الوصف': exp.title,
-          'المبلغ (ج.م)': Number(exp.amount) || 0,
-          'التصنيف': exp.category,
-          'الكاشير / الموظف': exp.staff_name || exp.cashier_name || 'غير منسوب',
-          'ملاحظات': exp.notes || '',
+        expensesSheetData.push({
+          'التاريخ': sanitizeExcelCell(d.toLocaleDateString('ar-EG')),
+          'الوقت': sanitizeExcelCell(d.toLocaleTimeString('ar-EG', { hour: '2-digit', minute: '2-digit' })),
+          'البيان / الوصف': sanitizeExcelCell(exp.title),
+          'المبلغ (ج.م)': roundMoney(exp.amount),
+          'التصنيف': sanitizeExcelCell(exp.category),
+          'الكاشير / الموظف': sanitizeExcelCell(exp.staff_name || exp.cashier_name || 'غير منسوب'),
+          'ملاحظات': sanitizeExcelCell(exp.notes || ''),
           'مؤرشف': exp.is_archived ? 'نعم' : 'لا',
-        };
-      });
+        });
+        writtenExpenseIds.push(exp.id);
+      }
       const expensesWs = XLSX.utils.json_to_sheet(
         expensesSheetData.length > 0 ? expensesSheetData : [{ 'ملاحظة': 'لا توجد مصروفات غير مؤرشفة' }]
       );
       XLSX.utils.book_append_sheet(wb, expensesWs, 'المصروفات');
 
-      // 5. Generate & trigger download of .xlsx file
       const wbout = XLSX.write(wb, { bookType: 'xlsx', type: 'array' });
       if (!wbout || (wbout as ArrayBuffer).byteLength === 0) {
-        throw new Error('Generated Excel buffer is empty');
+        throw new Error('ملف الإكسيل الناتج فارغ');
       }
-      const blob = new Blob([wbout], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+      const blob = new Blob([wbout], {
+        type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      });
       const fileName = `Chocolate_House_Monthly_Export_${monthStr}.xlsx`;
 
       const url = URL.createObjectURL(blob);
@@ -2572,149 +3516,128 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       document.body.removeChild(link);
       setTimeout(() => URL.revokeObjectURL(url), 1500);
     } catch (exportErr: any) {
-      console.error('[StoreContext] Excel export failed before reset:', exportErr);
+      console.error('[StoreContext] Excel export failed before archival:', exportErr);
       showToast(
-        language === 'ar'
-          ? `فشل تصدير ملف الإكسيل، لم يتم مسح أو أرشفة أي بيانات: ${exportErr?.message || exportErr}`
-          : `Excel export failed; no data was reset or archived: ${exportErr?.message || exportErr}`,
+        `فشل تصدير ملف الإكسيل، لم يتم أرشفة أي بيانات: ${exportErr?.message || exportErr}`,
         'error'
       );
       throw exportErr;
     }
 
-    // 6. ONLY AFTER Excel build & download succeeded:
-    //    - Reset current-month orders as currently designed
-    //    - Archive ALL non-archived expenses (SET is_archived = true; keep rows in DB)
+    // ONLY AFTER Excel build & download succeeded: archive ONLY the exact written IDs (zero .delete() on orders/order_items!)
     if (supabase) {
       try {
-        console.info(`[StoreContext] Resetting orders for ${monthStr} and archiving all non-archived expenses...`);
+        console.info(`[StoreContext] Archiving ${writtenOrderIds.length} written orders and ${writtenExpenseIds.length} written expenses...`);
 
-        // Delete current-month order_items first if IDs exist
-        if (targetOrderIds.length > 0) {
-          const { error: itemsDelErr } = await supabase
-            .from('order_items')
-            .delete()
-            .in('order_id', targetOrderIds);
-          if (itemsDelErr) {
-            throw itemsDelErr;
+        for (const idChunk of chunkArray(writtenOrderIds, 150)) {
+          const { error: ordersArchErr } = await supabase
+            .from('orders')
+            .update({ is_archived: true, is_monthly_archived: true })
+            .in('id', idChunk);
+
+          if (ordersArchErr) {
+            if (isMissingColumnError(ordersArchErr, 'is_monthly_archived')) {
+              console.warn('[StoreContext] Column is_monthly_archived missing; falling back to is_archived = true');
+              const { error: fallbackArchErr } = await supabase
+                .from('orders')
+                .update({ is_archived: true })
+                .in('id', idChunk);
+              if (fallbackArchErr) throw fallbackArchErr;
+            } else {
+              throw ordersArchErr;
+            }
           }
         }
 
-        // Delete current-month orders by IDs or date range
-        if (targetOrderIds.length > 0) {
-          const { error: ordersDelErr } = await supabase
-            .from('orders')
-            .delete()
-            .in('id', targetOrderIds);
-          if (ordersDelErr) {
-            throw ordersDelErr;
-          }
-        } else {
-          const { error: ordersDelRangeErr } = await supabase
-            .from('orders')
-            .delete()
-            .gte('created_at', startOfMonthIso)
-            .lte('created_at', endOfMonthIso);
-          if (ordersDelRangeErr) {
-            throw ordersDelRangeErr;
-          }
-        }
-
-        // Archive ALL non-archived expenses (rows remain in Supabase with is_archived = true)
-        if (targetExpenseIds.length > 0) {
+        for (const idChunk of chunkArray(writtenExpenseIds, 150)) {
           const { error: expensesArchErr } = await supabase
             .from('expenses')
             .update({ is_archived: true })
-            .in('id', targetExpenseIds);
+            .in('id', idChunk);
           if (expensesArchErr) {
             throw expensesArchErr;
           }
         }
-
-        const { error: expensesSweepErr } = await supabase
-          .from('expenses')
-          .update({ is_archived: true })
-          .or('is_archived.eq.false,is_archived.is.null');
-        if (expensesSweepErr) {
-          throw expensesSweepErr;
-        }
-
-        console.info('[StoreContext] Monthly orders reset and all active expenses archived in Supabase.');
       } catch (err: any) {
-        console.error('[StoreContext] Failed resetting monthly orders or archiving expenses in Supabase:', err);
+        console.error('[StoreContext] Failed archiving monthly orders or expenses in Supabase:', err);
         showToast(
-          language === 'ar'
-            ? `تم تنزيل الإكسيل، ولكن تعذر إكمال التحديث في قاعدة البيانات: ${err.message || err}`
-            : `Excel downloaded, but database reset/archiving failed: ${err.message || err}`,
+          `تم تنزيل الإكسيل، ولكن تعذر إكمال الأرشفة في قاعدة البيانات: ${err.message || err}`,
           'error'
         );
         throw err;
       }
     }
 
-    // 7. Update local state: remove deleted month orders, mark all expenses as archived
-    setOrders((prev) =>
-      prev.filter((o) => {
-        const d = new Date(o.created_at);
-        return !(d >= startOfMonth && d <= endOfMonth);
-      })
-    );
-    invalidateCache('orders');
+    // Update local state strictly for written explicit IDs (rows remain archived in memory/DB without deletion)
+    const writtenOrderIdSet = new Set(writtenOrderIds);
+    const writtenExpenseIdSet = new Set(writtenExpenseIds);
 
-    setExpenses((prev) => prev.map((e) => ({ ...e, is_archived: true })));
-    invalidateCache('expenses');
+    if (writtenOrderIdSet.size > 0) {
+      updateOrdersState(
+        (prev) =>
+          prev.map((o) =>
+            writtenOrderIdSet.has(o.id)
+              ? { ...o, is_archived: true, is_monthly_archived: true }
+              : o
+          ),
+        'exportAndResetMonthlyData:archiveWrittenOrders'
+      );
+      invalidateCache('orders');
+    }
+
+    if (writtenExpenseIdSet.size > 0) {
+      setExpenses((prev) =>
+        prev.map((e) => (writtenExpenseIdSet.has(e.id) ? { ...e, is_archived: true } : e))
+      );
+      invalidateCache('expenses');
+    }
 
     showToast(
       language === 'ar'
-        ? `تم تنزيل الإكسيل وحذف ${monthOrders.length} طلب وأرشفة ${allUnarchivedExpenses.length} مصروف بنجاح`
-        : `Excel downloaded: ${monthOrders.length} orders reset & ${allUnarchivedExpenses.length} expenses archived`,
+        ? `تم تنزيل الإكسيل وأرشفة ${writtenOrderIds.length} طلب و ${writtenExpenseIds.length} مصروف بنجاح`
+        : `Excel downloaded: ${writtenOrderIds.length} orders & ${writtenExpenseIds.length} expenses archived`,
       'success'
     );
 
     return {
       bestSeller,
-      totalOrders: monthOrders.length,
+      totalOrders: writtenOrderIds.length,
       totalSales,
-      totalExpensesCount: allUnarchivedExpenses.length,
+      totalExpensesCount: writtenExpenseIds.length,
       totalExpensesAmount,
     };
   };
 
-  // 8b. Owner: Export & Reset Shift Reports (.xlsx & Permanent Database Deletion)
+  // 8b. Owner: Export & Reset Shift Reports (.xlsx & DB cleanup for written shift_reports only)
   const exportAndResetShiftReports = async (): Promise<{
     totalShifts: number;
     totalSales: number;
   }> => {
     let allShifts: ShiftReport[] = [];
-    let targetShiftIds: string[] = [];
 
-    // 1. Query ALL rows from Supabase shift_reports
     if (supabase) {
       try {
-        const { data: dbShifts, error: shiftErr } = await supabase
-          .from('shift_reports')
-          .select('*')
-          .order('created_at', { ascending: false });
-
-        if (!shiftErr && Array.isArray(dbShifts)) {
-          allShifts = dbShifts as ShiftReport[];
-          targetShiftIds = allShifts.map((s) => s.id);
-        } else if (shiftErr) {
-          console.warn('[StoreContext] Failed fetching shift_reports from Supabase:', shiftErr);
+        const { data: dbShifts, error: shiftErr } = await fetchPaginatedShiftReports(supabase);
+        if (shiftErr || !Array.isArray(dbShifts)) {
+          throw new Error(shiftErr?.message || 'تعذر تحميل تقارير الورديات من قاعدة البيانات');
         }
-      } catch (err) {
-        console.warn('[StoreContext] Exception fetching shift_reports for export:', err);
+        allShifts = dbShifts;
+      } catch (err: any) {
+        console.error('[StoreContext] Failed fetching shift_reports for export:', err);
+        showToast(
+          `فشل تحميل تقارير الورديات للتصدير، لم يتم حذف أي تقارير: ${err?.message || err}`,
+          'error'
+        );
+        throw err;
       }
-    }
-
-    // Fallback if offline or empty remote but local exists
-    if (allShifts.length === 0 && shiftReports.length > 0) {
+    } else {
       allShifts = [...shiftReports];
-      targetShiftIds = allShifts.map((s) => s.id);
     }
 
     const totalShifts = allShifts.length;
-    const totalSales = allShifts.reduce((sum, s) => sum + (Number(s.total_sales) || 0), 0);
+    const totalSales = roundMoney(
+      allShifts.reduce((sum, s) => sum + (Number(s.total_sales) || 0), 0)
+    );
 
     if (totalShifts === 0) {
       showToast(
@@ -2724,70 +3647,77 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       return { totalShifts: 0, totalSales: 0 };
     }
 
-    // 2. Generate Excel (.xlsx) file using SheetJS
-    const wb = XLSX.utils.book_new();
+    const writtenShiftIds: string[] = [];
 
-    const shiftsSheetData = allShifts.map((sr) => ({
-      'Shift #': sr.shift_number,
-      'Cashier Name': sr.cashier_name,
-      'Start Time': sr.start_time ? new Date(sr.start_time).toLocaleString() : '',
-      'End Time': sr.end_time ? new Date(sr.end_time).toLocaleString() : '',
-      'Orders Count': sr.total_orders_count ?? 0,
-      'Total Sales (EGP)': Number(sr.total_sales) || 0,
-      'Cash Sales (EGP)': Number(sr.cash_sales) || 0,
-      'Digital Sales (EGP)': Number(sr.digital_sales) || 0,
-      'Expenses Total (EGP)': Number(sr.expenses_total) || 0,
-      'System Expected Cash (EGP)': Number(sr.system_expected_cash) || 0,
-      'Cashier Reported Cash (EGP)': Number(sr.cashier_reported_cash) || 0,
-      'Discrepancy (EGP)': Number(sr.discrepancy) || 0,
-      'Notes': sr.notes || '',
-      'Created At': sr.created_at ? new Date(sr.created_at).toLocaleString() : '',
-    }));
+    try {
+      const wb = XLSX.utils.book_new();
+      const shiftsSheetData: Record<string, string | number>[] = [];
 
-    const shiftsWs = XLSX.utils.json_to_sheet(shiftsSheetData);
-    XLSX.utils.book_append_sheet(wb, shiftsWs, 'Shift Reports');
+      for (const sr of allShifts) {
+        shiftsSheetData.push({
+          'Shift #': sanitizeExcelCell(sr.shift_number),
+          'Cashier Name': sanitizeExcelCell(sr.cashier_name),
+          'Start Time': sanitizeExcelCell(sr.start_time ? new Date(sr.start_time).toLocaleString() : ''),
+          'End Time': sanitizeExcelCell(sr.end_time ? new Date(sr.end_time).toLocaleString() : ''),
+          'Orders Count': sr.total_orders_count ?? 0,
+          'Total Sales (EGP)': roundMoney(sr.total_sales),
+          'Cash Sales (EGP)': roundMoney(sr.cash_sales),
+          'Digital Sales (EGP)': roundMoney(sr.digital_sales),
+          'Expenses Total (EGP)': roundMoney(sr.expenses_total),
+          'System Expected Cash (EGP)': roundMoney(sr.system_expected_cash),
+          'Cashier Reported Cash (EGP)': roundMoney(sr.cashier_reported_cash),
+          'Discrepancy (EGP)': roundMoney(sr.discrepancy),
+          'Notes': sanitizeExcelCell(sr.notes || ''),
+          'Created At': sanitizeExcelCell(sr.created_at ? new Date(sr.created_at).toLocaleString() : ''),
+        });
+        writtenShiftIds.push(sr.id);
+      }
 
-    // 3. Trigger download of .xlsx file
-    const wbout = XLSX.write(wb, { bookType: 'xlsx', type: 'array' });
-    const blob = new Blob([wbout], {
-      type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-    });
-    const dateStr = new Date().toISOString().slice(0, 10);
-    const fileName = `Chocolate_House_Shift_Reports_Export_${dateStr}.xlsx`;
+      const shiftsWs = XLSX.utils.json_to_sheet(shiftsSheetData);
+      XLSX.utils.book_append_sheet(wb, shiftsWs, 'Shift Reports');
 
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = fileName;
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    setTimeout(() => URL.revokeObjectURL(url), 1500);
+      const wbout = XLSX.write(wb, { bookType: 'xlsx', type: 'array' });
+      if (!wbout || (wbout as ArrayBuffer).byteLength === 0) {
+        throw new Error('Generated shift reports Excel buffer is empty');
+      }
+      const blob = new Blob([wbout], {
+        type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      });
+      const dateStr = getCairoDateKey(new Date());
+      const fileName = `Chocolate_House_Shift_Reports_Export_${dateStr}.xlsx`;
 
-    // 4. ONLY AFTER download is triggered: PERMANENTLY DELETE shift_reports from Supabase
-    if (supabase) {
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = fileName;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      setTimeout(() => URL.revokeObjectURL(url), 1500);
+    } catch (exportErr: any) {
+      console.error('[StoreContext] Failed building shift reports Excel:', exportErr);
+      showToast(
+        language === 'ar'
+          ? `فشل تصدير تقارير الورديات: ${exportErr?.message || exportErr}`
+          : `Failed exporting shift reports: ${exportErr?.message || exportErr}`,
+        'error'
+      );
+      throw exportErr;
+    }
+
+    if (supabase && writtenShiftIds.length > 0) {
       try {
-        console.info(`[StoreContext] 🗑️ Permanently deleting ${targetShiftIds.length} shift reports from Supabase...`);
-        if (targetShiftIds.length > 0) {
+        console.info(`[StoreContext] Purging ${writtenShiftIds.length} exported shift_reports from Supabase...`);
+        for (const idChunk of chunkArray(writtenShiftIds, 150)) {
           const { error: delErr } = await supabase
             .from('shift_reports')
             .delete()
-            .in('id', targetShiftIds);
-
+            .in('id', idChunk);
           if (delErr) {
             console.error('[StoreContext] Supabase delete shift_reports error:', delErr);
             throw delErr;
           }
-        } else {
-          const { error: delAllErr } = await supabase
-            .from('shift_reports')
-            .delete()
-            .gte('created_at', '1970-01-01T00:00:00Z');
-          if (delAllErr) {
-            console.error('[StoreContext] Supabase delete all shift_reports error:', delAllErr);
-          }
         }
-        console.info('[StoreContext] ✅ Shift reports permanently deleted from Supabase.');
       } catch (err: any) {
         console.error('[StoreContext] Failed deleting shift reports from Supabase:', err);
         showToast(
@@ -2796,81 +3726,94 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             : `Warning: Excel file downloaded, but could not delete shift reports from cloud: ${err.message || err}`,
           'warning'
         );
+        return { totalShifts: writtenShiftIds.length, totalSales };
       }
     }
 
-    // 5. Update local state & invalidate cache so table becomes empty in real time
-    setShiftReports([]);
-    localStorage.setItem(STORAGE_KEYS.SHIFTS, JSON.stringify([]));
+    const purgedSet = new Set(writtenShiftIds);
+    setShiftReports((prev) => prev.filter((sr) => !purgedSet.has(sr.id)));
     invalidateCache('shift_reports');
 
     showToast(
       language === 'ar'
-        ? `تم تنزيل ملف الإكسيل وحذف ${totalShifts} تقرير وردية بنجاح من قاعدة البيانات`
-        : `Excel file downloaded and ${totalShifts} shift reports permanently deleted from database`,
+        ? `تم تنزيل ملف الإكسيل وحذف ${writtenShiftIds.length} تقرير وردية بنجاح من قاعدة البيانات`
+        : `Excel file downloaded and ${writtenShiftIds.length} shift reports deleted from database`,
       'success'
     );
 
-    return { totalShifts, totalSales };
+    return { totalShifts: writtenShiftIds.length, totalSales };
   };
 
   // 9. Auth State & Real Supabase Session Management
   const [currentUser, setCurrentUser] = useState<UserProfile | null>(null);
   const [isAuthLoading, setIsAuthLoading] = useState<boolean>(Boolean(supabase));
 
-  // Helper to map Supabase User to UserProfile strictly reading public.profiles
-  const resolveUserProfile = async (user: any): Promise<UserProfile | null> => {
+  // Helper to resolve Supabase User strictly from public.profiles without confusing transient network errors with unauthorized accounts
+  const resolveUserProfile = async (
+    user: any
+  ): Promise<
+    | { status: 'authorized'; profile: UserProfile }
+    | { status: 'unauthorized' }
+    | { status: 'error'; error: unknown }
+  > => {
     let role: UserRole | null = null;
     let name = user.user_metadata?.full_name || user.user_metadata?.name || user.email?.split('@')[0] || 'Staff';
 
-    if (supabase) {
-      try {
-        // 1. Direct lookup by user UUID in public.profiles table
-        const { data: profile, error: profileErr } = await supabase
+    if (!supabase) {
+      return { status: 'error', error: new Error('Supabase client is not configured') };
+    }
+
+    try {
+      const { data: profile, error: profileErr } = await supabase
+        .from('profiles')
+        .select('id, email, full_name, role')
+        .eq('id', user.id)
+        .maybeSingle();
+
+      if (profileErr) {
+        console.warn('[StoreContext] Transient/DB error resolving profile by id:', profileErr);
+        return { status: 'error', error: profileErr };
+      }
+
+      if (profile?.role && (profile.role === 'owner' || profile.role === 'cashier')) {
+        role = profile.role as UserRole;
+        name = profile.full_name || name;
+      } else {
+        const { data: profileByEmail, error: emailErr } = await supabase
           .from('profiles')
           .select('id, email, full_name, role')
-          .eq('id', user.id)
+          .eq('email', user.email)
           .maybeSingle();
 
-        if (profile?.role && (profile.role === 'owner' || profile.role === 'cashier')) {
-          role = profile.role as UserRole;
-          name = profile.full_name || name;
-          console.info(`[StoreContext] 👤 Resolved verified role "${role}" from public.profiles for ${user.email}`);
-        } else {
-          // 2. Lookup by email in public.profiles if UUID didn't match
-          const { data: profileByEmail, error: emailErr } = await supabase
-            .from('profiles')
-            .select('id, email, full_name, role')
-            .eq('email', user.email)
-            .maybeSingle();
-
-          if (profileByEmail?.role && (profileByEmail.role === 'owner' || profileByEmail.role === 'cashier')) {
-            role = profileByEmail.role as UserRole;
-            name = profileByEmail.full_name || name;
-            console.info(`[StoreContext] 👤 Resolved verified role "${role}" via email in public.profiles for ${user.email}`);
-          } else if (profileErr || emailErr) {
-            console.warn('[StoreContext] Could not find authorized role in public.profiles:', profileErr || emailErr);
-          }
+        if (emailErr) {
+          console.warn('[StoreContext] Transient/DB error resolving profile by email:', emailErr);
+          return { status: 'error', error: emailErr };
         }
-      } catch (err) {
-        console.warn('[StoreContext] Exception resolving profile from public.profiles:', err);
+
+        if (profileByEmail?.role && (profileByEmail.role === 'owner' || profileByEmail.role === 'cashier')) {
+          role = profileByEmail.role as UserRole;
+          name = profileByEmail.full_name || name;
+        }
       }
+    } catch (err) {
+      console.warn('[StoreContext] Exception resolving profile from public.profiles:', err);
+      return { status: 'error', error: err };
     }
 
-    // STRICT ZERO-TRUST RULE: If user has NO valid matching row in public.profiles with an explicit role, DENY access completely
     if (!role) {
-      console.warn(`[StoreContext] ⛔ Access Denied: User ${user.email} (${user.id}) has no valid role in public.profiles`);
-      return null;
+      console.warn(`[StoreContext] Access Denied: User ${user.email} (${user.id}) has no valid role in public.profiles`);
+      return { status: 'unauthorized' };
     }
 
-    const profile: UserProfile = {
-      id: user.id,
-      email: user.email || '',
-      role,
-      name,
+    return {
+      status: 'authorized',
+      profile: {
+        id: user.id,
+        email: user.email || '',
+        role,
+        name,
+      },
     };
-
-    return profile;
   };
 
   // Sync Supabase Auth session on mount and listen to changes
@@ -2882,32 +3825,29 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
     let mounted = true;
 
-    // Check existing active Supabase session
     supabase.auth
       .getSession()
       .then(async ({ data: { session }, error }) => {
         if (!mounted) return;
         if (session?.user && !error) {
-          try {
-            const profile = await resolveUserProfile(session.user);
-            if (profile) {
-              if (mounted) {
-                setCurrentUser(profile);
-                localStorage.setItem(STORAGE_KEYS.USER, JSON.stringify(profile));
-              }
-            } else {
-              // Unregistered user with no profile row - sign them out immediately
-              await supabase.auth.signOut();
-              if (mounted) {
-                setCurrentUser(null);
-                localStorage.removeItem(STORAGE_KEYS.USER);
-              }
-            }
-          } catch (e) {
-            console.warn('[StoreContext] Failed to resolve user profile:', e);
+          const res = await resolveUserProfile(session.user);
+          if (!mounted) return;
+          if (res.status === 'authorized') {
+            setCurrentUser(res.profile);
+            localStorage.setItem(STORAGE_KEYS.USER, JSON.stringify(res.profile));
+          } else if (res.status === 'unauthorized') {
+            await supabase.auth.signOut();
             if (mounted) {
               setCurrentUser(null);
               localStorage.removeItem(STORAGE_KEYS.USER);
+            }
+          } else {
+            // Preserve cached profile during transient network hiccups instead of kicking user out
+            try {
+              const cached = localStorage.getItem(STORAGE_KEYS.USER);
+              if (cached) setCurrentUser(JSON.parse(cached));
+            } catch (err) {
+              console.warn('[StoreContext] Failed restoring cached profile on transient error:', err);
             }
           }
         } else {
@@ -2919,38 +3859,28 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       .catch((err) => {
         console.warn('[StoreContext] getSession error:', err);
         if (mounted) {
-          setCurrentUser(null);
           setIsAuthLoading(false);
         }
       });
 
-    // Real-time auth state updates (e.g. login, logout, token refresh)
     const {
       data: { subscription },
-    } = supabase.auth.onAuthStateChange(async (_event, session) => {
+    } = supabase.auth.onAuthStateChange(async (event, session) => {
       if (!mounted) return;
       if (session?.user) {
-        try {
-          const profile = await resolveUserProfile(session.user);
-          if (profile) {
-            if (mounted) {
-              setCurrentUser(profile);
-              localStorage.setItem(STORAGE_KEYS.USER, JSON.stringify(profile));
-            }
-          } else {
-            // Unauthorized user without an explicit role row - reject and sign out
-            await supabase.auth.signOut();
-            if (mounted) {
-              setCurrentUser(null);
-              localStorage.removeItem(STORAGE_KEYS.USER);
-            }
-          }
-        } catch (e) {
-          console.warn('[StoreContext] onAuthStateChange profile resolution error:', e);
+        const res = await resolveUserProfile(session.user);
+        if (!mounted) return;
+        if (res.status === 'authorized') {
+          setCurrentUser(res.profile);
+          localStorage.setItem(STORAGE_KEYS.USER, JSON.stringify(res.profile));
+        } else if (res.status === 'unauthorized') {
+          await supabase.auth.signOut();
           if (mounted) {
             setCurrentUser(null);
             localStorage.removeItem(STORAGE_KEYS.USER);
           }
+        } else {
+          console.warn(`[StoreContext] Ignoring transient profile lookup failure during auth event "${event}"`);
         }
       } else {
         setCurrentUser(null);
@@ -2969,7 +3899,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     email: string,
     password?: string,
     targetRole?: 'owner' | 'cashier',
-    name?: string
+    _name?: string
   ): Promise<{ success: boolean; error?: string }> => {
     if (!supabase) {
       return { success: false, error: 'Supabase client is not configured' };
@@ -2991,10 +3921,19 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       }
 
       if (data?.user) {
-        const profile = await resolveUserProfile(data.user);
+        const res = await resolveUserProfile(data.user);
 
-        // Zero-trust check: User MUST have a matching row in public.profiles with role 'owner' or 'cashier'
-        if (!profile) {
+        if (res.status === 'error') {
+          return {
+            success: false,
+            error:
+              language === 'ar'
+                ? 'تعذر التحقق من الصلاحيات بسبب مشكلة اتصال مؤقتة، يرجى المحاولة مرة أخرى.'
+                : 'Temporary connection error while verifying permissions. Please try again.',
+          };
+        }
+
+        if (res.status === 'unauthorized') {
           await supabase.auth.signOut();
           setCurrentUser(null);
           localStorage.removeItem(STORAGE_KEYS.USER);
@@ -3007,8 +3946,8 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           };
         }
 
-        // Enforce role authorization:
-        // 1. If logging into Owner portal, user must have 'owner' role in public.profiles
+        const profile = res.profile;
+
         if (targetRole === 'owner' && profile.role !== 'owner') {
           await supabase.auth.signOut();
           setCurrentUser(null);
@@ -3022,7 +3961,6 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           };
         }
 
-        // 2. If logging into Cashier portal, user must have 'cashier' OR 'owner' role
         if (targetRole === 'cashier' && profile.role !== 'cashier' && profile.role !== 'owner') {
           await supabase.auth.signOut();
           setCurrentUser(null);
@@ -3135,6 +4073,9 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         endShiftAndReconcile,
         refetchShiftReports,
         exportAndResetShiftReports,
+        loadCashierShiftData,
+        loadOwnerPeriodData,
+        getMonthlyExportPreview,
         exportAndResetMonthlyData,
         currentUser,
         isAuthLoading,

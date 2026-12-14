@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { useStore } from '../context/StoreContext';
 import { Logo } from './Logo';
 import { OrderStatus, Expense, Product, OrderType, PaymentMethod, SelectedAddon, ProductVariantOption } from '../types';
@@ -13,6 +13,12 @@ import {
 import { getGroups, findSubCategoryForProduct, SubCategoryConfig } from '../config/menuStructure';
 import { AuthModal } from './AuthModal';
 import { ProductCustomizeModal } from './ProductCustomizeModal';
+import {
+  roundMoney,
+  parseValidAmount,
+  MAX_MONEY_AMOUNT,
+  MAX_SHIFT_CASH_AMOUNT,
+} from '../utils/appHelpers';
 import {
   Banknote,
   CreditCard,
@@ -74,6 +80,7 @@ export const CashierDashboard: React.FC = () => {
     setActiveReceiptOrder,
     currentUser,
     isAuthLoading,
+    loadCashierShiftData,
     logout,
     setActiveView,
     showToast,
@@ -86,7 +93,9 @@ export const CashierDashboard: React.FC = () => {
     try {
       const saved = localStorage.getItem('chocolate_house_active_staff');
       if (saved) return saved;
-    } catch {}
+    } catch (err) {
+      console.warn('[CashierDashboard] Failed reading active staff from localStorage:', err);
+    }
     const activeStaff = cashierStaffList?.find((s) => s.is_active !== false);
     return activeStaff?.name || currentUser?.name || 'Ahmed';
   });
@@ -104,7 +113,9 @@ export const CashierDashboard: React.FC = () => {
     setClosingStaffName(name);
     try {
       localStorage.setItem('chocolate_house_active_staff', name);
-    } catch {}
+    } catch (err) {
+      console.warn('[CashierDashboard] Failed saving active staff to localStorage:', err);
+    }
     showToast(
       language === 'ar'
         ? `الكاشير المسؤول الآن: ${name}`
@@ -129,6 +140,12 @@ export const CashierDashboard: React.FC = () => {
       setIsAddingStaff(false);
     }
   };
+
+  useEffect(() => {
+    if (!isAuthLoading && currentUser && (currentUser.role === 'cashier' || currentUser.role === 'owner')) {
+      void loadCashierShiftData();
+    }
+  }, [isAuthLoading, currentUser, loadCashierShiftData]);
 
   // 1. Strict Role & Auth Guard
   if (isAuthLoading) {
@@ -185,20 +202,53 @@ export const CashierDashboard: React.FC = () => {
 
   // Financial Calculations for the Shift
   const validDailyOrders = dailyOrders.filter((o) => o.status !== 'cancelled');
-  const totalRevenue = validDailyOrders.reduce((sum, o) => sum + o.total, 0);
+  const totalRevenue = roundMoney(validDailyOrders.reduce((sum, o) => sum + o.total, 0));
 
-  const cashOrdersSales = validDailyOrders
-    .filter((o) => o.payment_method === 'cod')
-    .reduce((sum, o) => sum + o.total, 0);
+  const cashOrdersSales = roundMoney(
+    validDailyOrders
+      .filter((o) => o.payment_method === 'cod')
+      .reduce((sum, o) => sum + o.total, 0)
+  );
 
-  const digitalOrdersSales = validDailyOrders
-    .filter((o) => o.payment_method === 'instapay_wallet')
-    .reduce((sum, o) => sum + o.total, 0);
+  const digitalOrdersSales = roundMoney(
+    validDailyOrders
+      .filter((o) => o.payment_method === 'instapay_wallet')
+      .reduce((sum, o) => sum + o.total, 0)
+  );
 
-  const totalShiftExpenses = dailyExpenses.reduce((sum, e) => sum + e.amount, 0);
+  const totalShiftExpenses = roundMoney(
+    dailyExpenses.reduce((sum, e) => sum + (Number(e.amount) || 0), 0)
+  );
 
   // Expected Physical Drawer Cash: Cash Orders Sales - Cash Expenses (Digital payments excluded)
-  const expectedPhysicalDrawerCash = Math.max(0, cashOrdersSales - totalShiftExpenses);
+  const expectedPhysicalDrawerCash = roundMoney(Math.max(0, cashOrdersSales - totalShiftExpenses));
+
+  // Scoped Shift Close preview matching endShiftAndReconcile attribution rules
+  const closingCashierTarget = (
+    closingStaffName.trim() ||
+    activeStaffName.trim() ||
+    currentUser?.name ||
+    'Cashier'
+  ).trim();
+  const closingCashierOrders = validDailyOrders.filter(
+    (o) => (o.staff_name || '').trim() === closingCashierTarget
+  );
+  const closingCashSales = roundMoney(
+    closingCashierOrders
+      .filter((o) => o.payment_method === 'cod')
+      .reduce((sum, o) => sum + o.total, 0)
+  );
+  const closingDigitalSales = roundMoney(
+    closingCashierOrders
+      .filter((o) => o.payment_method === 'instapay_wallet')
+      .reduce((sum, o) => sum + o.total, 0)
+  );
+  const closingExpensesTotal = roundMoney(
+    dailyExpenses
+      .filter((e) => (e.staff_name || e.cashier_name || '').trim() === closingCashierTarget)
+      .reduce((sum, e) => sum + (Number(e.amount) || 0), 0)
+  );
+  const closingExpectedCash = roundMoney(Math.max(0, closingCashSales - closingExpensesTotal));
 
   // POS Helper Functions
   const handleAddToPosCart = (
@@ -208,7 +258,8 @@ export const CashierDashboard: React.FC = () => {
     selectedVariant?: ProductVariantOption,
     qtyToAdd = 1
   ) => {
-    if (product.stock <= 0) {
+    const safeStock = Math.max(0, Number(product.stock) || 0);
+    if (safeStock <= 0) {
       showToast(
         language === 'ar' ? 'هذا الصنف غير متوفر حالياً بالمخزون' : 'This item is currently out of stock',
         'warning'
@@ -228,8 +279,8 @@ export const CashierDashboard: React.FC = () => {
       : getProductBasePrice(product);
 
     const nonSizeAddons = selectedAddons.filter((a) => a.category !== 'size');
-    const addonTotal = nonSizeAddons.reduce((sum, a) => sum + (Number(a.price) || 0), 0);
-    const unitPrice = basePrice + addonTotal;
+    const addonTotal = roundMoney(nonSizeAddons.reduce((sum, a) => sum + (Number(a.price) || 0), 0));
+    const unitPrice = roundMoney(basePrice + addonTotal);
 
     const variantLabel = chosenVariant ? getVariantLabel(chosenVariant, language) : undefined;
     const addonKey = nonSizeAddons.map((a) => a.id).sort().join('_');
@@ -240,11 +291,11 @@ export const CashierDashboard: React.FC = () => {
       const existing = prev.find((item) => item.id === itemId);
       if (existing) {
         const nextQty = existing.quantity + qtyToAdd;
-        if (nextQty > product.stock) {
+        if (nextQty > safeStock) {
           showToast(
             language === 'ar'
-              ? `الكمية القصوى المتاحة بالمخزون هي ${product.stock}`
-              : `Maximum available stock is ${product.stock}`,
+              ? `الكمية القصوى المتاحة بالمخزون هي ${safeStock}`
+              : `Maximum available stock is ${safeStock}`,
             'warning'
           );
           return prev;
@@ -253,7 +304,7 @@ export const CashierDashboard: React.FC = () => {
           item.id === itemId ? { ...item, quantity: nextQty } : item
         );
       }
-      const cappedQty = Math.min(Math.max(1, qtyToAdd), product.stock);
+      const cappedQty = Math.min(Math.max(1, qtyToAdd), safeStock);
       return [
         ...prev,
         {
@@ -276,13 +327,14 @@ export const CashierDashboard: React.FC = () => {
       return prev
         .map((item) => {
           if (item.id === itemId) {
+            const safeStock = Math.max(0, Number(item.product.stock) || 0);
             const newQty = item.quantity + delta;
             if (newQty <= 0) return null;
-            if (newQty > item.product.stock) {
+            if (newQty > safeStock) {
               showToast(
                 language === 'ar'
-                  ? `الكمية القصوى المتاحة بالمخزون هي ${item.product.stock}`
-                  : `Maximum available stock is ${item.product.stock}`,
+                  ? `الكمية القصوى المتاحة بالمخزون هي ${safeStock}`
+                  : `Maximum available stock is ${safeStock}`,
                 'warning'
               );
               return item;
@@ -299,27 +351,25 @@ export const CashierDashboard: React.FC = () => {
     setPosCart((prev) => prev.filter((item) => item.id !== itemId));
   };
 
-  const posSubtotal = posCart.reduce((sum, item) => sum + item.unit_price * item.quantity, 0);
+  const posSubtotal = roundMoney(
+    posCart.reduce((sum, item) => sum + item.unit_price * item.quantity, 0)
+  );
 
-  const posDiscount = posCart.reduce((sum, item) => {
-    if (item.product.discount_price && item.product.discount_price < item.product.price) {
-      return sum + (item.product.price - item.product.discount_price) * item.quantity;
-    }
-    return sum;
-  }, 0);
+  const posDiscount = roundMoney(
+    posCart.reduce((sum, item) => {
+      if (item.product.discount_price && item.product.discount_price < item.product.price) {
+        return sum + (item.product.price - item.product.discount_price) * item.quantity;
+      }
+      return sum;
+    }, 0)
+  );
 
-  const parsedDeliveryFee =
-    posDeliveryFeeInput.trim() === '' ? NaN : Number(posDeliveryFeeInput.trim());
-  const isDeliveryFeeValid =
-    posOrderType !== 'delivery' ||
-    (posDeliveryFeeInput.trim() !== '' &&
-      Number.isFinite(parsedDeliveryFee) &&
-      parsedDeliveryFee >= 0 &&
-      parsedDeliveryFee <= 1000);
+  const parsedDeliveryFeeResult = parseValidAmount(posDeliveryFeeInput, { min: 0, max: 1000 });
+  const isDeliveryFeeValid = posOrderType !== 'delivery' || parsedDeliveryFeeResult.ok;
 
   const posDeliveryFee =
-    posOrderType === 'delivery' && isDeliveryFeeValid ? parsedDeliveryFee : 0;
-  const posTotal = posSubtotal + posDeliveryFee;
+    posOrderType === 'delivery' && parsedDeliveryFeeResult.ok ? parsedDeliveryFeeResult.value : 0;
+  const posTotal = roundMoney(posSubtotal + posDeliveryFee);
 
   const handleCreatePosOrder = (e: React.FormEvent) => {
     e.preventDefault();
@@ -364,14 +414,14 @@ export const CashierDashboard: React.FC = () => {
         product_name_en: item.product.name_en,
         product_name_ar: item.product.name_ar,
         quantity: item.quantity,
-        unit_price: item.unit_price,
-        total_price: item.unit_price * item.quantity,
+        unit_price: roundMoney(item.unit_price),
+        total_price: roundMoney(item.unit_price * item.quantity),
         image: item.product.image,
         variant_id: item.variant_id,
         variant_label: item.variant_label,
         selected_size: item.selected_size,
         selected_addons: item.selected_addons || [],
-        addon_total: item.addon_total || 0,
+        addon_total: roundMoney(item.addon_total || 0),
       };
     });
 
@@ -498,12 +548,12 @@ export const CashierDashboard: React.FC = () => {
 
   const handleAddExpenseSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    const amount = parseFloat(expAmount);
-    if (!expTitle.trim() || !Number.isFinite(amount) || amount <= 0 || amount > 100000) {
+    const parsedAmount = parseValidAmount(expAmount, { min: 0.01, max: MAX_MONEY_AMOUNT });
+    if (!expTitle.trim() || !parsedAmount.ok) {
       showToast(
         language === 'ar'
-          ? 'يرجى إدخال بيان المصروف ومبلغ صالح أكبر من 0'
-          : 'Please enter expense title and valid amount (> 0)',
+          ? `يرجى إدخال بيان المصروف ومبلغ صالح بين 0.01 و ${MAX_MONEY_AMOUNT}`
+          : `Please enter expense title and valid amount (0.01 - ${MAX_MONEY_AMOUNT})`,
         'warning'
       );
       return;
@@ -514,7 +564,7 @@ export const CashierDashboard: React.FC = () => {
     addExpense({
       title: expTitle.trim(),
       category: expCategory,
-      amount,
+      amount: parsedAmount.value,
       notes: expNotes.trim() || undefined,
       cashier_name: responsibleStaff,
       staff_name: activeStaffName.trim() || undefined,
@@ -528,15 +578,23 @@ export const CashierDashboard: React.FC = () => {
 
   const handleEndShiftSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    const physicalAmount = parseFloat(physicalCashInput);
-    if (isNaN(physicalAmount) || physicalAmount < 0) return;
+    const parsedCash = parseValidAmount(physicalCashInput, { min: 0, max: MAX_SHIFT_CASH_AMOUNT });
+    if (!parsedCash.ok) {
+      showToast(
+        language === 'ar'
+          ? `يرجى إدخال مبلغ نقدي صالح بالدرج (0 - ${MAX_SHIFT_CASH_AMOUNT})`
+          : `Please enter a valid counted cash amount (0 - ${MAX_SHIFT_CASH_AMOUNT})`,
+        'warning'
+      );
+      return;
+    }
 
     const staffToAttribute = closingStaffName.trim() || activeStaffName.trim() || currentUser?.name || 'Cashier';
 
     setIsEndingShift(true);
     try {
       const report = await endShiftAndReconcile(
-        physicalAmount,
+        parsedCash.value,
         staffToAttribute,
         shiftNotes.trim() || undefined
       );
@@ -884,12 +942,15 @@ export const CashierDashboard: React.FC = () => {
 
                       <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
                         {section.items.map((product) => {
-                          const isOutOfStock = product.stock <= 0;
+                          const safeStock = Math.max(0, Number(product.stock) || 0);
+                          const isOutOfStock = safeStock <= 0;
                           const variants = getProductVariants(product);
                           const hasVars = variants.length > 0;
-                          const displayPrice = hasVars
-                            ? resolveVariantPrice(product, variants[0])
-                            : getProductBasePrice(product);
+                          const displayPrice = roundMoney(
+                            hasVars
+                              ? resolveVariantPrice(product, variants[0])
+                              : getProductBasePrice(product)
+                          );
 
                           return (
                             <div
@@ -920,14 +981,14 @@ export const CashierDashboard: React.FC = () => {
                                       className={`text-[9px] font-black px-1.5 py-0.5 rounded-md ${
                                         isOutOfStock
                                           ? 'bg-rose-600 text-white'
-                                          : product.stock <= 10
+                                          : safeStock <= 10
                                           ? 'bg-amber-500 text-white'
                                           : 'bg-emerald-600 text-white'
                                       }`}
                                     >
                                       {isOutOfStock
                                         ? language === 'ar' ? 'نفد' : 'Out'
-                                        : `${product.stock} ${language === 'ar' ? 'متاح' : 'left'}`}
+                                        : `${safeStock} ${language === 'ar' ? 'متاح' : 'left'}`}
                                     </span>
                                   </div>
                                 </div>
@@ -993,12 +1054,15 @@ export const CashierDashboard: React.FC = () => {
                 ) : (
                   <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
                     {filteredPosProducts.map((product) => {
-                      const isOutOfStock = product.stock <= 0;
+                      const safeStock = Math.max(0, Number(product.stock) || 0);
+                      const isOutOfStock = safeStock <= 0;
                       const variants = getProductVariants(product);
                       const hasVars = variants.length > 0;
-                      const displayPrice = hasVars
-                        ? resolveVariantPrice(product, variants[0])
-                        : getProductBasePrice(product);
+                      const displayPrice = roundMoney(
+                        hasVars
+                          ? resolveVariantPrice(product, variants[0])
+                          : getProductBasePrice(product)
+                      );
                       const { subCategory } = findSubCategoryForProduct(product);
 
                       return (
@@ -1030,14 +1094,14 @@ export const CashierDashboard: React.FC = () => {
                                   className={`text-[9px] font-black px-1.5 py-0.5 rounded-md ${
                                     isOutOfStock
                                       ? 'bg-rose-600 text-white'
-                                      : product.stock <= 10
+                                      : safeStock <= 10
                                       ? 'bg-amber-500 text-white'
                                       : 'bg-emerald-600 text-white'
                                   }`}
                                 >
                                   {isOutOfStock
                                     ? language === 'ar' ? 'نفد' : 'Out'
-                                    : `${product.stock} ${language === 'ar' ? 'متاح' : 'left'}`}
+                                    : `${safeStock} ${language === 'ar' ? 'متاح' : 'left'}`}
                                 </span>
                               </div>
                             </div>
@@ -1141,8 +1205,8 @@ export const CashierDashboard: React.FC = () => {
                   </div>
                 ) : (
                   posCart.map((item) => {
-                    const unitPrice = item.unit_price || (item.product.discount_price || item.product.price);
-                    const itemTotal = unitPrice * item.quantity;
+                    const unitPrice = roundMoney(item.unit_price || (item.product.discount_price || item.product.price));
+                    const itemTotal = roundMoney(unitPrice * item.quantity);
                     return (
                       <div
                         key={item.id}
@@ -1751,8 +1815,9 @@ export const CashierDashboard: React.FC = () => {
                   </thead>
                   <tbody className="divide-y divide-gray-100">
                     {filteredStockProducts.map((p) => {
-                      const isOutOfStock = p.stock <= 0;
-                      const isLowStock = p.stock > 0 && p.stock <= 10;
+                      const safeStock = Math.max(0, Number(p.stock) || 0);
+                      const isOutOfStock = safeStock <= 0;
+                      const isLowStock = safeStock > 0 && safeStock <= 10;
                       return (
                         <tr key={p.id} className="hover:bg-gray-50 transition-colors">
                           <td className="p-3">
@@ -1805,7 +1870,7 @@ export const CashierDashboard: React.FC = () => {
                             )}
                           </td>
                           <td className="p-3 font-mono font-bold text-sm">
-                            {p.stock}
+                            {safeStock}
                           </td>
                           <td className="p-3">
                             {isOutOfStock ? (
@@ -2013,22 +2078,26 @@ export const CashierDashboard: React.FC = () => {
                   </div>
                 </div>
 
-                {/* Expected physical summary */}
+                {/* Expected physical summary scoped strictly to the closing cashier */}
                 <div className="p-3.5 rounded-xl bg-[#FFFBF5] border border-[#D4AF37]/30 space-y-1.5 text-xs">
+                  <div className="flex justify-between text-[11px] font-bold text-[#8C6212] pb-1 border-b border-[#D4AF37]/20">
+                    <span>{language === 'ar' ? `وردية الكاشير: ${closingCashierTarget}` : `Shift for: ${closingCashierTarget}`}</span>
+                    <span>{closingCashierOrders.length} {language === 'ar' ? 'طلبات' : 'orders'}</span>
+                  </div>
                   <div className="flex justify-between">
                     <span>Shift Cash Orders Sales:</span>
-                    <span className="font-bold font-mono">{cashOrdersSales.toFixed(2)} EGP</span>
+                    <span className="font-bold font-mono">{closingCashSales.toFixed(2)} EGP</span>
                   </div>
                   <div className="flex justify-between text-rose-600">
                     <span>Minus Cash Expenses:</span>
-                    <span className="font-bold font-mono">-{totalShiftExpenses.toFixed(2)} EGP</span>
+                    <span className="font-bold font-mono">-{closingExpensesTotal.toFixed(2)} EGP</span>
                   </div>
                   <div className="flex justify-between pt-1 border-t font-black text-[#2B140E]">
                     <span>{t.systemExpected}:</span>
-                    <span className="text-[#8C6212] font-mono">{expectedPhysicalDrawerCash.toFixed(2)} EGP</span>
+                    <span className="text-[#8C6212] font-mono">{closingExpectedCash.toFixed(2)} EGP</span>
                   </div>
                   <p className="text-[10px] text-gray-400 italic">
-                    * Note: InstaPay/Digital payments ({digitalOrdersSales.toFixed(2)} EGP) are received electronically and excluded from drawer cash.
+                    * Note: InstaPay/Digital payments ({closingDigitalSales.toFixed(2)} EGP) are received electronically and excluded from drawer cash. Only this cashier’s shift orders and expenses will be archived.
                   </p>
                 </div>
 
@@ -2063,6 +2132,7 @@ export const CashierDashboard: React.FC = () => {
                       type="number"
                       required
                       min="0"
+                      max={MAX_SHIFT_CASH_AMOUNT}
                       step="any"
                       id="cashier-physical-cash-input"
                       value={physicalCashInput}

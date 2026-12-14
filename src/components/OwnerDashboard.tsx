@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { useStore } from '../context/StoreContext';
 import { Logo } from './Logo';
 import { Product, CategoryType, OrderStatus, ProductVariantOption, VariantPriceMode } from '../types';
@@ -14,6 +14,17 @@ import {
 import { OWNER_CATEGORY_OPTIONS } from '../config/menuStructure';
 import { SUPABASE_SQL_SCHEMA } from '../lib/supabaseSchema';
 import { supabase } from '../lib/supabase';
+import {
+  roundMoney,
+  parseValidAmount,
+  MAX_MONEY_AMOUNT,
+  isSameCairoDay,
+  isSameCairoMonth,
+  isSameCairoYear,
+  sanitizeTelHref,
+  sanitizeWhatsAppDigits,
+  sanitizeMailtoHref,
+} from '../utils/appHelpers';
 import {
   TrendingUp,
   CreditCard,
@@ -69,6 +80,8 @@ export const OwnerDashboard: React.FC = () => {
     orders,
     expenses,
     shiftReports,
+    loadOwnerPeriodData,
+    getMonthlyExportPreview,
     exportAndResetMonthlyData,
     refetchShiftReports,
     exportAndResetShiftReports,
@@ -132,6 +145,14 @@ export const OwnerDashboard: React.FC = () => {
   const [isExportModalOpen, setIsExportModalOpen] = useState(false);
   const [exportedSummary, setExportedSummary] = useState<any>(null);
   const [isExporting, setIsExporting] = useState(false);
+  const [exportPreview, setExportPreview] = useState<{
+    totalOrders: number;
+    totalRevenue: number;
+    totalExpensesCount: number;
+    totalExpensesAmount: number;
+  } | null>(null);
+  const [isLoadingExportPreview, setIsLoadingExportPreview] = useState(false);
+  const [exportPreviewError, setExportPreviewError] = useState<string | null>(null);
 
   // Export Shift Reports Modal Confirmation
   const [isExportShiftsModalOpen, setIsExportShiftsModalOpen] = useState(false);
@@ -146,25 +167,44 @@ export const OwnerDashboard: React.FC = () => {
   const [isSqlModalOpen, setIsSqlModalOpen] = useState(false);
   const [copiedSql, setCopiedSql] = useState(false);
 
-  // Filter orders by period
+  const localPreviewUrlRef = useRef<string | null>(null);
+  const copiedEmailsTimerRef = useRef<number | null>(null);
+
+  const revokeLocalPreview = () => {
+    if (localPreviewUrlRef.current) {
+      URL.revokeObjectURL(localPreviewUrlRef.current);
+      localPreviewUrlRef.current = null;
+    }
+  };
+
+  useEffect(() => {
+    return () => {
+      revokeLocalPreview();
+      if (copiedEmailsTimerRef.current !== null) {
+        window.clearTimeout(copiedEmailsTimerRef.current);
+      }
+    };
+  }, []);
+
+  // Load DB-filtered & .range()-paginated data whenever Owner switches periodFilter
+  useEffect(() => {
+    void loadOwnerPeriodData(periodFilter);
+  }, [periodFilter, loadOwnerPeriodData]);
+
+  // Exclude monthly-archived orders from active dashboard tabs & metrics (rows remain intact in DB)
+  const activeOrders = orders.filter((o) => !o.is_monthly_archived);
+
+  // Filter orders by period using Africa/Cairo calendar boundaries
   const now = new Date();
-  const filteredOrders = orders.filter((order) => {
+  const filteredOrders = activeOrders.filter((order) => {
     if (order.is_archived && periodFilter === 'daily') return false;
-    const orderDate = new Date(order.created_at);
 
     if (periodFilter === 'daily') {
-      return (
-        orderDate.getDate() === now.getDate() &&
-        orderDate.getMonth() === now.getMonth() &&
-        orderDate.getFullYear() === now.getFullYear()
-      );
+      return isSameCairoDay(order.created_at, now);
     } else if (periodFilter === 'monthly') {
-      return (
-        orderDate.getMonth() === now.getMonth() &&
-        orderDate.getFullYear() === now.getFullYear()
-      );
+      return isSameCairoMonth(order.created_at, now);
     } else {
-      return orderDate.getFullYear() === now.getFullYear();
+      return isSameCairoYear(order.created_at, now);
     }
   }).filter((order) => {
     if (selectedStaffFilter !== 'all') {
@@ -185,37 +225,28 @@ export const OwnerDashboard: React.FC = () => {
     );
   });
 
-  // Current Month orders & expenses specifically for export and reset calculations
-  const currentMonthOrders = orders.filter((o) => {
-    const d = new Date(o.created_at);
-    return d.getMonth() === now.getMonth() && d.getFullYear() === now.getFullYear();
-  });
-  const currentMonthRevenue = currentMonthOrders.reduce(
-    (sum, o) => sum + (o.status !== 'cancelled' ? o.total : 0),
-    0
+  // Current Month orders & expenses specifically for export and archive calculations
+  const currentMonthOrders = activeOrders.filter((o) => isSameCairoMonth(o.created_at, now));
+  const currentMonthRevenue = roundMoney(
+    currentMonthOrders.reduce((sum, o) => sum + (o.status !== 'cancelled' ? o.total : 0), 0)
   );
 
-  // Active unarchived expenses (all dates) for Export & Reset preview
+  // Active unarchived expenses (all dates) for Export & Archive preview
   const activeUnarchivedExpenses = expenses.filter((e) => !e.is_archived);
-  const activeUnarchivedExpensesAmount = activeUnarchivedExpenses.reduce(
-    (sum, e) => sum + (Number(e.amount) || 0),
-    0
+  const activeUnarchivedExpensesAmount = roundMoney(
+    activeUnarchivedExpenses.reduce((sum, e) => sum + (Number(e.amount) || 0), 0)
   );
 
   // Filter operational expenses by BOTH periodFilter AND selectedStaffFilter (always excluding archived expenses)
   const filteredExpenses = expenses.filter((exp) => {
     if (exp.is_archived) return false;
-    const expDate = new Date(exp.created_at);
 
     const matchesPeriod =
       periodFilter === 'daily'
-        ? expDate.getDate() === now.getDate() &&
-          expDate.getMonth() === now.getMonth() &&
-          expDate.getFullYear() === now.getFullYear()
+        ? isSameCairoDay(exp.created_at, now)
         : periodFilter === 'monthly'
-        ? expDate.getMonth() === now.getMonth() &&
-          expDate.getFullYear() === now.getFullYear()
-        : expDate.getFullYear() === now.getFullYear();
+        ? isSameCairoMonth(exp.created_at, now)
+        : isSameCairoYear(exp.created_at, now);
 
     if (!matchesPeriod) return false;
 
@@ -231,22 +262,28 @@ export const OwnerDashboard: React.FC = () => {
 
   // Financial Calculations
   const nonCancelledOrders = filteredOrders.filter((o) => o.status !== 'cancelled');
-  const totalRevenue = nonCancelledOrders.reduce((sum, o) => sum + o.total, 0);
+  const totalRevenue = roundMoney(nonCancelledOrders.reduce((sum, o) => sum + o.total, 0));
 
-  const totalDigitalSales = nonCancelledOrders
-    .filter((o) => o.payment_method === 'instapay_wallet')
-    .reduce((sum, o) => sum + o.total, 0);
+  const totalDigitalSales = roundMoney(
+    nonCancelledOrders
+      .filter((o) => o.payment_method === 'instapay_wallet')
+      .reduce((sum, o) => sum + o.total, 0)
+  );
 
-  const totalCashSales = nonCancelledOrders
-    .filter((o) => o.payment_method === 'cod')
-    .reduce((sum, o) => sum + o.total, 0);
+  const totalCashSales = roundMoney(
+    nonCancelledOrders
+      .filter((o) => o.payment_method === 'cod')
+      .reduce((sum, o) => sum + o.total, 0)
+  );
 
-  const totalExpensesAmount = filteredExpenses.reduce((sum, e) => sum + (Number(e.amount) || 0), 0);
-  const netProfit = Math.max(0, totalRevenue - totalExpensesAmount);
+  const totalExpensesAmount = roundMoney(
+    filteredExpenses.reduce((sum, e) => sum + (Number(e.amount) || 0), 0)
+  );
+  const netProfit = roundMoney(Math.max(0, totalRevenue - totalExpensesAmount));
 
   // Best seller calculation
   const productCountMap: Record<string, { product: Product; qty: number }> = {};
-  orders.forEach((o) => {
+  activeOrders.forEach((o) => {
     if (o.status === 'cancelled') return;
     o.items.forEach((item) => {
       const p = products.find((prod) => prod.id === item.product_id);
@@ -260,6 +297,7 @@ export const OwnerDashboard: React.FC = () => {
   const bestSellerItem = Object.values(productCountMap).sort((a, b) => b.qty - a.qty)[0];
 
   const handleOpenAddProduct = () => {
+    revokeLocalPreview();
     setEditingProduct(null);
     setFormNameEn('');
     setFormNameAr('');
@@ -281,6 +319,7 @@ export const OwnerDashboard: React.FC = () => {
   };
 
   const handleOpenEditProduct = (p: Product) => {
+    revokeLocalPreview();
     setEditingProduct(p);
     setFormNameEn(p.name_en);
     setFormNameAr(p.name_ar);
@@ -289,7 +328,7 @@ export const OwnerDashboard: React.FC = () => {
     setFormPrice(p.price.toString());
     setFormDiscountPrice(p.discount_price ? p.discount_price.toString() : '');
     setFormCategory(p.category);
-    setFormStock(p.stock.toString());
+    setFormStock(Math.max(0, Number(p.stock) || 0).toString());
     setFormImage(p.image);
     setFormIsBestSeller(Boolean(p.is_best_seller));
     const existingVariants = getProductVariants(p);
@@ -326,8 +365,10 @@ export const OwnerDashboard: React.FC = () => {
       return;
     }
 
-    // 3. Immediate local preview thumbnail
+    // 3. Immediate local preview thumbnail (revoke any previous blob URL first)
+    revokeLocalPreview();
     const localPreviewUrl = URL.createObjectURL(file);
+    localPreviewUrlRef.current = localPreviewUrl;
     setFormImage(localPreviewUrl);
 
     // 4. Send file directly to Supabase Storage bucket 'product-images'
@@ -347,8 +388,8 @@ export const OwnerDashboard: React.FC = () => {
       // Auto-create bucket if missing
       try {
         await supabase.storage.createBucket(BUCKET_NAME, { public: true });
-      } catch {
-        // Bucket may already exist or managed via SQL
+      } catch (bucketErr) {
+        console.warn('[OwnerDashboard] createBucket skipped:', bucketErr);
       }
 
       const fileExt = file.name.split('.').pop()?.toLowerCase() || 'jpg';
@@ -379,6 +420,7 @@ export const OwnerDashboard: React.FC = () => {
         .getPublicUrl(filePath);
 
       if (publicUrlData?.publicUrl) {
+        revokeLocalPreview();
         setFormImage(publicUrlData.publicUrl);
       }
     } catch (err: any) {
@@ -399,19 +441,18 @@ export const OwnerDashboard: React.FC = () => {
     e.preventDefault();
     setVariantFormError(null);
 
-    const price = parseFloat(formPrice);
-    const stock = parseInt(formStock, 10);
-    const discountPrice = formDiscountPrice ? parseFloat(formDiscountPrice) : undefined;
+    const parsedPrice = parseValidAmount(formPrice, { min: 0, max: MAX_MONEY_AMOUNT });
+    const parsedStock = parseValidAmount(formStock, { min: 0, max: MAX_MONEY_AMOUNT, round: false });
+    const parsedDiscount = formDiscountPrice.trim()
+      ? parseValidAmount(formDiscountPrice, { min: 0, max: MAX_MONEY_AMOUNT })
+      : null;
 
     if (
       !formNameEn.trim() ||
       !formNameAr.trim() ||
-      !Number.isFinite(price) ||
-      price < 0 ||
-      price > 100000 ||
-      !Number.isFinite(stock) ||
-      stock < 0 ||
-      stock > 100000
+      !parsedPrice.ok ||
+      !parsedStock.ok ||
+      !Number.isInteger(parsedStock.value)
     ) {
       showToast(
         language === 'ar'
@@ -422,9 +463,13 @@ export const OwnerDashboard: React.FC = () => {
       return;
     }
 
+    const price = parsedPrice.value;
+    const stock = parsedStock.value;
+    const discountPrice = parsedDiscount && parsedDiscount.ok ? parsedDiscount.value : undefined;
+
     if (
-      discountPrice !== undefined &&
-      (!Number.isFinite(discountPrice) || discountPrice < 0 || discountPrice >= price)
+      (parsedDiscount && !parsedDiscount.ok) ||
+      (discountPrice !== undefined && discountPrice >= price)
     ) {
       showToast(
         language === 'ar'
@@ -459,8 +504,9 @@ export const OwnerDashboard: React.FC = () => {
           return;
         }
         const mode: VariantPriceMode = v.price_mode === 'absolute' ? 'absolute' : 'delta';
-        const val = mode === 'absolute' ? Number(v.price) : Number(v.price_delta ?? 0);
-        if (!Number.isFinite(val) || val < 0 || val > 100000) {
+        const rawVal = mode === 'absolute' ? v.price : (v.price_delta ?? 0);
+        const parsedVal = parseValidAmount(rawVal, { min: 0, max: MAX_MONEY_AMOUNT });
+        if (!parsedVal.ok) {
           setVariantFormError(
             language === 'ar'
               ? `قيمة السعر للخيار رقم ${i + 1} غير صالحة (0 - 100000)`
@@ -468,6 +514,7 @@ export const OwnerDashboard: React.FC = () => {
           );
           return;
         }
+        const val = parsedVal.value;
         cleanedVariants.push({
           id: (v.id || `var-${i + 1}`).trim(),
           label_ar: labelAr || labelEn,
@@ -529,12 +576,40 @@ export const OwnerDashboard: React.FC = () => {
     try {
       const result = await exportAndResetMonthlyData();
       setExportedSummary(result);
+      void loadOwnerPeriodData(periodFilter);
     } catch (err) {
       console.error('Export and reset error:', err);
     } finally {
       setIsExporting(false);
     }
   };
+
+  // Load paginated full-month export preview when opening the Export & Archive modal
+  useEffect(() => {
+    if (!isExportModalOpen) return;
+    let active = true;
+    setIsLoadingExportPreview(true);
+    setExportPreviewError(null);
+    void getMonthlyExportPreview()
+      .then((preview) => {
+        if (active) setExportPreview(preview);
+      })
+      .catch((err: any) => {
+        console.error('[OwnerDashboard] Failed loading monthly export preview:', err);
+        if (active) {
+          setExportPreviewError(
+            err?.message ||
+              (language === 'ar' ? 'تعذر تحميل معاينة التصدير' : 'Failed loading export preview')
+          );
+        }
+      })
+      .finally(() => {
+        if (active) setIsLoadingExportPreview(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [isExportModalOpen, getMonthlyExportPreview, language]);
 
   // Auto-refresh shift reports from Supabase when opening the shifts tab
   useEffect(() => {
@@ -794,7 +869,7 @@ export const OwnerDashboard: React.FC = () => {
                 : 'bg-white text-[#2B140E] hover:bg-[#FFFBF5]'
             }`}
           >
-            <span>Order Management ({orders.length})</span>
+            <span>Order Management ({activeOrders.length})</span>
           </button>
 
           <button
@@ -1099,7 +1174,8 @@ export const OwnerDashboard: React.FC = () => {
                   </thead>
                   <tbody className="divide-y divide-gray-100">
                     {products.map((p) => {
-                      const isLow = p.stock <= 15;
+                      const safeStock = Math.max(0, Number(p.stock) || 0);
+                      const isLow = safeStock <= 15;
                       const hasDiscount = p.discount_price && p.discount_price < p.price;
                       return (
                         <tr key={p.id} className="hover:bg-amber-50/40 transition-colors">
@@ -1145,14 +1221,14 @@ export const OwnerDashboard: React.FC = () => {
                           <td className="p-3.5">
                             <span
                               className={`px-2.5 py-1 rounded-full text-xs font-extrabold font-mono ${
-                                p.stock === 0
+                                safeStock === 0
                                   ? 'bg-red-100 text-red-800'
                                   : isLow
                                   ? 'bg-amber-100 text-amber-900 border border-amber-300'
                                   : 'bg-emerald-100 text-emerald-800'
                               }`}
                             >
-                              {p.stock} units
+                              {safeStock} units
                             </span>
                           </td>
                           <td className="p-3.5">
@@ -1391,35 +1467,53 @@ export const OwnerDashboard: React.FC = () => {
                             <td className="p-3.5 whitespace-nowrap">
                               <div className="flex items-center gap-1.5 font-mono">
                                 <span>{msg.phone}</span>
-                                <a
-                                  href={`tel:${msg.phone}`}
-                                  className="p-1 rounded-md text-gray-500 hover:text-green-700 hover:bg-green-50"
-                                  title="Call"
-                                >
-                                  <Phone className="w-3 h-3" />
-                                </a>
-                                <a
-                                  href={`https://wa.me/${msg.phone.replace(/[^0-9]/g, '')}`}
-                                  target="_blank"
-                                  rel="noreferrer"
-                                  className="p-1 rounded-md text-emerald-600 hover:bg-emerald-50 font-bold text-[10px]"
-                                  title="WhatsApp"
-                                >
-                                  WA
-                                </a>
+                                {(() => {
+                                  const telHref = sanitizeTelHref(msg.phone);
+                                  return telHref ? (
+                                    <a
+                                      href={telHref}
+                                      className="p-1 rounded-md text-gray-500 hover:text-green-700 hover:bg-green-50"
+                                      title="Call"
+                                    >
+                                      <Phone className="w-3 h-3" />
+                                    </a>
+                                  ) : null;
+                                })()}
+                                {(() => {
+                                  const waDigits = sanitizeWhatsAppDigits(msg.phone);
+                                  return waDigits ? (
+                                    <a
+                                      href={`https://wa.me/${waDigits}`}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      className="p-1 rounded-md text-emerald-600 hover:bg-emerald-50 font-bold text-[10px]"
+                                      title="WhatsApp"
+                                    >
+                                      WA
+                                    </a>
+                                  ) : null;
+                                })()}
                               </div>
                             </td>
                             <td className="p-3.5 text-gray-600 whitespace-nowrap">
-                              {msg.email ? (
-                                <a
-                                  href={`mailto:${msg.email}`}
-                                  className="hover:underline text-blue-700 font-mono"
-                                >
-                                  {msg.email}
-                                </a>
-                              ) : (
-                                <span className="text-gray-400">—</span>
-                              )}
+                              {(() => {
+                                const mailtoHref = sanitizeMailtoHref(msg.email);
+                                if (mailtoHref) {
+                                  return (
+                                    <a
+                                      href={mailtoHref}
+                                      className="hover:underline text-blue-700 font-mono"
+                                    >
+                                      {msg.email}
+                                    </a>
+                                  );
+                                }
+                                return msg.email ? (
+                                  <span className="font-mono text-gray-700">{msg.email}</span>
+                                ) : (
+                                  <span className="text-gray-400">—</span>
+                                );
+                              })()}
                             </td>
                             <td className="p-3.5 max-w-xs truncate">
                               <div className="font-semibold text-[#2B140E] truncate">
@@ -1503,7 +1597,13 @@ export const OwnerDashboard: React.FC = () => {
                     navigator.clipboard.writeText(emails);
                     setCopiedEmails(true);
                     showToast(language === 'ar' ? 'تم نسخ جميع الإيميلات إلى الحافظة' : 'Copied all emails to clipboard', 'success');
-                    setTimeout(() => setCopiedEmails(false), 2000);
+                    if (copiedEmailsTimerRef.current !== null) {
+                      window.clearTimeout(copiedEmailsTimerRef.current);
+                    }
+                    copiedEmailsTimerRef.current = window.setTimeout(() => {
+                      setCopiedEmails(false);
+                      copiedEmailsTimerRef.current = null;
+                    }, 2000);
                   }}
                   disabled={newsletterSubscribers.length === 0}
                   className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold bg-[#2B140E] text-[#F7E7A9] hover:bg-[#1A0A06] transition-colors shrink-0 disabled:opacity-50"
@@ -1662,10 +1762,10 @@ export const OwnerDashboard: React.FC = () => {
                   {language === 'ar' ? 'طلبات الكاشير المنسوبة' : 'Attributed Cashier Orders'}
                 </span>
                 <div className="text-2xl font-black text-[#8C6212] mt-1">
-                  {orders.filter((o) => o.staff_name).length}
+                  {activeOrders.filter((o) => o.staff_name).length}
                 </div>
                 <span className="text-[10px] text-gray-500">
-                  {language === 'ar' ? 'مقابل' : 'vs'} {orders.filter((o) => !o.staff_name).length} {language === 'ar' ? 'طلب أونلاين' : 'online orders'}
+                  {language === 'ar' ? 'مقابل' : 'vs'} {activeOrders.filter((o) => !o.staff_name).length} {language === 'ar' ? 'طلب أونلاين' : 'online orders'}
                 </span>
               </div>
 
@@ -1698,8 +1798,12 @@ export const OwnerDashboard: React.FC = () => {
                   </thead>
                   <tbody className="divide-y divide-gray-100">
                     {cashierStaffList?.map((staff) => {
-                      const staffOrders = orders.filter((o) => o.staff_name === staff.name);
-                      const staffSales = staffOrders.reduce((sum, o) => sum + (o.total || 0), 0);
+                      const staffOrders = activeOrders.filter((o) => o.staff_name === staff.name);
+                      const staffSales = roundMoney(
+                        staffOrders
+                          .filter((o) => o.status !== 'cancelled')
+                          .reduce((sum, o) => sum + (o.total || 0), 0)
+                      );
                       const staffShifts = shiftReports.filter((sr) => sr.cashier_name === staff.name);
                       const isActive = staff.is_active !== false;
 
@@ -1814,22 +1918,32 @@ export const OwnerDashboard: React.FC = () => {
 
             <div className="pt-2 flex flex-wrap items-center justify-between gap-2 border-t pt-3">
               <div className="flex items-center gap-2">
-                <a
-                  href={`tel:${selectedMessage.phone}`}
-                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-bold bg-green-600 text-white hover:bg-green-700"
-                >
-                  <PhoneCall className="w-3 h-3" />
-                  <span>Call</span>
-                </a>
-                <a
-                  href={`https://wa.me/${selectedMessage.phone.replace(/[^0-9]/g, '')}`}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-bold bg-[#25D366] text-white hover:bg-[#20b858]"
-                >
-                  <MessageSquare className="w-3 h-3" />
-                  <span>WhatsApp</span>
-                </a>
+                {(() => {
+                  const telHref = sanitizeTelHref(selectedMessage.phone);
+                  return telHref ? (
+                    <a
+                      href={telHref}
+                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-bold bg-green-600 text-white hover:bg-green-700"
+                    >
+                      <PhoneCall className="w-3 h-3" />
+                      <span>Call</span>
+                    </a>
+                  ) : null;
+                })()}
+                {(() => {
+                  const waDigits = sanitizeWhatsAppDigits(selectedMessage.phone);
+                  return waDigits ? (
+                    <a
+                      href={`https://wa.me/${waDigits}`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-bold bg-[#25D366] text-white hover:bg-[#20b858]"
+                    >
+                      <MessageSquare className="w-3 h-3" />
+                      <span>WhatsApp</span>
+                    </a>
+                  ) : null;
+                })()}
                 <button
                   onClick={() => {
                     const nextStatus = selectedMessage.status === 'resolved' ? 'read' : 'resolved';
@@ -2321,7 +2435,10 @@ export const OwnerDashboard: React.FC = () => {
                         />
                         <button
                           type="button"
-                          onClick={() => setFormImage('')}
+                          onClick={() => {
+                            revokeLocalPreview();
+                            setFormImage('');
+                          }}
                           title={language === 'ar' ? 'إزالة الصورة' : 'Remove image'}
                           className="absolute -top-1.5 -right-1.5 w-5 h-5 bg-rose-600 text-white rounded-full flex items-center justify-center shadow-md hover:bg-rose-700 transition-colors"
                         >
@@ -2485,7 +2602,10 @@ export const OwnerDashboard: React.FC = () => {
               <div className="pt-3 flex items-center justify-end gap-2">
                 <button
                   type="button"
-                  onClick={() => setIsProductModalOpen(false)}
+                  onClick={() => {
+                    revokeLocalPreview();
+                    setIsProductModalOpen(false);
+                  }}
                   className="px-4 py-2 rounded-xl text-xs font-bold text-gray-500 hover:bg-gray-100"
                 >
                   {t.close}
@@ -2540,24 +2660,44 @@ export const OwnerDashboard: React.FC = () => {
                 </p>
 
                 <div className="p-3.5 rounded-xl bg-[#FFFBF5] border border-[#D4AF37]/30 text-xs space-y-1.5">
-                  <div className="flex justify-between">
-                    <span>{language === 'ar' ? 'طلبات الشهر الحالي:' : 'Current Month Total Orders:'}</span>
-                    <span className="font-bold">{currentMonthOrders.length}</span>
-                  </div>
-                  <div className="flex justify-between">
-                    <span>{language === 'ar' ? 'إيرادات الشهر الحالي:' : 'Current Month Gross Revenue:'}</span>
-                    <span className="font-bold">{currentMonthRevenue.toFixed(2)} EGP</span>
-                  </div>
-                  <div className="flex justify-between text-rose-700">
-                    <span>{language === 'ar' ? 'المصروفات غير المؤرشفة:' : 'Active Unarchived Expenses:'}</span>
-                    <span className="font-bold">
-                      {activeUnarchivedExpenses.length} ({activeUnarchivedExpensesAmount.toFixed(2)} EGP)
-                    </span>
-                  </div>
+                  {isLoadingExportPreview ? (
+                    <div className="flex items-center justify-center gap-2 py-2 text-[#8C6212] font-semibold">
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      <span>
+                        {language === 'ar' ? 'جارٍ تحميل إحصائيات الشهر من قاعدة البيانات...' : 'Loading full-month database totals...'}
+                      </span>
+                    </div>
+                  ) : exportPreviewError ? (
+                    <div className="p-2 rounded-lg bg-rose-50 border border-rose-200 text-rose-700 font-semibold">
+                      {exportPreviewError}
+                    </div>
+                  ) : (
+                    <>
+                      <div className="flex justify-between">
+                        <span>{language === 'ar' ? 'طلبات الشهر الحالي:' : 'Current Month Total Orders:'}</span>
+                        <span className="font-bold">
+                          {exportPreview ? exportPreview.totalOrders : currentMonthOrders.length}
+                        </span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span>{language === 'ar' ? 'إيرادات الشهر الحالي:' : 'Current Month Gross Revenue:'}</span>
+                        <span className="font-bold">
+                          {(exportPreview ? exportPreview.totalRevenue : currentMonthRevenue).toFixed(2)} EGP
+                        </span>
+                      </div>
+                      <div className="flex justify-between text-rose-700">
+                        <span>{language === 'ar' ? 'المصروفات غير المؤرشفة:' : 'Active Unarchived Expenses:'}</span>
+                        <span className="font-bold">
+                          {exportPreview ? exportPreview.totalExpensesCount : activeUnarchivedExpenses.length} (
+                          {(exportPreview ? exportPreview.totalExpensesAmount : activeUnarchivedExpensesAmount).toFixed(2)} EGP)
+                        </span>
+                      </div>
+                    </>
+                  )}
                   <p className="text-[11px] text-amber-900 bg-amber-50 p-2.5 rounded-lg border border-amber-200 mt-1 leading-relaxed">
                     {language === 'ar'
-                      ? 'سيتم توليد ملف إكسيل (.xlsx) بأربع صفحات (الطلبات، تفاصيل الأصناف، تقارير الورديات، جميع المصروفات غير المؤرشفة) وبدء التنزيل فوراً. وفقط بعد بدء التنزيل، سيتم إعادة تعيين طلبات الشهر وأرشفة كافة المصروفات (is_archived = true) مع بقائها في قاعدة البيانات.'
-                      : 'Generates a multi-sheet Excel (.xlsx) file (Orders, Order Items, Shifts Audit, All Unarchived Expenses) and triggers download. Only after download begins, this month’s orders are reset and all active expenses are archived (is_archived = true) while remaining in the database.'}
+                      ? 'سيتم توليد ملف إكسيل (.xlsx) بأربع صفحات (الطلبات، تفاصيل الأصناف، تقارير الورديات، جميع المصروفات غير المؤرشفة) وبدء التنزيل فوراً. وفقط بعد بدء التنزيل، سيتم أرشفة طلبات الشهر وكافة المصروفات (is_archived = true) مع بقائها محفوظة بأمان في قاعدة البيانات.'
+                      : 'Generates a multi-sheet Excel (.xlsx) file (Orders, Order Items, Shifts Audit, All Unarchived Expenses) and triggers download. Only after download begins, this month’s orders and active expenses are archived in the database (zero deletions).'}
                   </p>
                 </div>
 
@@ -2583,10 +2723,10 @@ export const OwnerDashboard: React.FC = () => {
                     {isExporting ? (
                       <>
                         <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                        <span>{language === 'ar' ? 'جارٍ التصدير والحذف...' : 'Generating & Resetting...'}</span>
+                        <span>{language === 'ar' ? 'جارٍ التصدير والأرشفة...' : 'Generating & Archiving...'}</span>
                       </>
                     ) : (
-                      language === 'ar' ? 'تنزيل إكسيل (.xlsx) وإعادة التعيين' : 'Download Excel (.xlsx) & Reset Month'
+                      language === 'ar' ? 'تنزيل إكسيل (.xlsx) وأرشفة الشهر' : 'Download Excel (.xlsx) & Archive Month'
                     )}
                   </button>
                 </div>
@@ -2597,11 +2737,11 @@ export const OwnerDashboard: React.FC = () => {
                   <Sparkles className="w-6 h-6" />
                 </div>
                 <h3 className="text-base font-bold text-[#2B140E]">
-                  {language === 'ar' ? 'تم تنزيل الإكسيل وحذف بيانات الشهر بنجاح!' : 'Export Complete & Month Reset!'}
+                  {language === 'ar' ? 'تم تنزيل الإكسيل وأرشفة بيانات الشهر بنجاح!' : 'Export Complete & Month Archived!'}
                 </h3>
                 <div className="p-3.5 rounded-xl bg-[#FFFBF5] border border-[#D4AF37]/30 text-xs space-y-1.5 text-left">
                   <div className="flex justify-between">
-                    <span>{language === 'ar' ? 'الطلبات المصدرة والمحذوفة:' : 'Exported & Deleted Orders:'}</span>
+                    <span>{language === 'ar' ? 'الطلبات المصدرة والمؤرشفة:' : 'Exported & Archived Orders:'}</span>
                     <span className="font-bold">{exportedSummary.totalOrders}</span>
                   </div>
                   <div className="flex justify-between">
