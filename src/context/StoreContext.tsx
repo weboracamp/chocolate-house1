@@ -68,6 +68,58 @@ export interface CartItem extends OrderItem {
   stock: number;
 }
 
+export interface MonthlyExportSummary {
+  bestSeller: Product | null;
+  totalOrders: number;
+  totalSales: number;
+  totalExpensesCount: number;
+  totalExpensesAmount: number;
+}
+
+export class ShiftArchiveRetryError extends Error {
+  readonly isShiftArchiveRetryError = true;
+  readonly cutoffIso: string;
+  readonly report: ShiftReport;
+  readonly archivedOrdersCount: number;
+  readonly archivedExpensesCount: number;
+
+  constructor(
+    message: string,
+    payload: {
+      cutoffIso: string;
+      report: ShiftReport;
+      archivedOrdersCount: number;
+      archivedExpensesCount: number;
+    }
+  ) {
+    super(message);
+    this.name = 'ShiftArchiveRetryError';
+    this.cutoffIso = payload.cutoffIso;
+    this.report = payload.report;
+    this.archivedOrdersCount = payload.archivedOrdersCount;
+    this.archivedExpensesCount = payload.archivedExpensesCount;
+  }
+}
+
+export class MonthlyArchiveRetryError extends Error {
+  readonly isMonthlyArchiveRetryError = true;
+  readonly cutoffIso: string;
+  readonly summary: MonthlyExportSummary;
+
+  constructor(
+    message: string,
+    payload: {
+      cutoffIso: string;
+      summary: MonthlyExportSummary;
+    }
+  ) {
+    super(message);
+    this.name = 'MonthlyArchiveRetryError';
+    this.cutoffIso = payload.cutoffIso;
+    this.summary = payload.summary;
+  }
+}
+
 interface StoreContextType {
   // Language & i18n
   language: Language;
@@ -139,6 +191,12 @@ interface StoreContextType {
   shiftReports: ShiftReport[];
   currentShiftId: string;
   endShiftAndReconcile: (cashierReportedCash: number, cashierName: string, notes?: string) => Promise<ShiftReport>;
+  retryShiftArchive: (params: {
+    cutoffIso: string;
+    report: ShiftReport;
+    archivedOrdersCount?: number;
+    archivedExpensesCount?: number;
+  }) => Promise<ShiftReport>;
   refetchShiftReports: (forceRefresh?: boolean) => Promise<void>;
   exportAndResetShiftReports: () => Promise<{ totalShifts: number; totalSales: number }>;
   
@@ -153,13 +211,11 @@ interface StoreContextType {
   }>;
 
   // Monthly Export & Reset (Owner)
-  exportAndResetMonthlyData: () => Promise<{
-    bestSeller: Product | null;
-    totalOrders: number;
-    totalSales: number;
-    totalExpensesCount: number;
-    totalExpensesAmount: number;
-  }>;
+  exportAndResetMonthlyData: () => Promise<MonthlyExportSummary>;
+  retryMonthlyArchive: (params: {
+    cutoffIso: string;
+    summary: MonthlyExportSummary;
+  }) => Promise<MonthlyExportSummary>;
   
   // Auth
   currentUser: UserProfile | null;
@@ -207,7 +263,7 @@ const REALTIME_TABLES = [
   'cashier_staff',
 ] as const;
 
-function chunkArray<T>(items: T[], chunkSize = 150): T[][] {
+function chunkArray<T>(items: T[], chunkSize = 50): T[][] {
   const result: T[][] = [];
   for (let i = 0; i < items.length; i += chunkSize) {
     result.push(items.slice(i, i + chunkSize));
@@ -398,7 +454,7 @@ async function fetchOrderItemsForOrderIds(
   orderIds: string[]
 ): Promise<{ items: any[] | null; error: any }> {
   if (orderIds.length === 0) return { items: [], error: null };
-  const chunks = chunkArray(orderIds, 100);
+  const chunks = chunkArray(orderIds, 50);
   const allItems: any[] = [];
   for (const chunk of chunks) {
     const { data, error } = await fetchAllPaginatedRows<any>((from, to) =>
@@ -426,7 +482,7 @@ async function fetchPaginatedActiveUnarchivedOrders(
     client
       .from('orders')
       .select('*')
-      .eq('is_archived', false)
+      .or('is_archived.eq.false,is_archived.is.null')
       .or('is_monthly_archived.eq.false,is_monthly_archived.is.null')
       .order('created_at', { ascending: false })
       .order('id', { ascending: false })
@@ -438,7 +494,7 @@ async function fetchPaginatedActiveUnarchivedOrders(
       client
         .from('orders')
         .select('*')
-        .eq('is_archived', false)
+        .or('is_archived.eq.false,is_archived.is.null')
         .order('created_at', { ascending: false })
         .order('id', { ascending: false })
         .range(from, to)
@@ -510,18 +566,32 @@ async function fetchPaginatedOwnerPeriodOrders(
   return { data: assembleOrders(result.data, itemsData), error: null };
 }
 
+async function fetchPaginatedShiftCloseOrders(
+  client: NonNullable<typeof supabase>,
+  cutoffIso: string
+): Promise<{ data: any[] | null; error: any }> {
+  return fetchAllPaginatedRows<any>((from, to) =>
+    client
+      .from('orders')
+      .select('id, total, status, payment_method, created_at, is_archived')
+      .or('is_archived.eq.false,is_archived.is.null')
+      .lte('created_at', cutoffIso)
+      .order('created_at', { ascending: false })
+      .order('id', { ascending: false })
+      .range(from, to)
+  );
+}
+
 async function fetchPaginatedMonthlyExportOrders(
   client: NonNullable<typeof supabase>,
-  startIso: string,
-  endIso: string
+  cutoffIso: string
 ): Promise<{ data: any[] | null; error: any }> {
   let result = await fetchAllPaginatedRows<any>((from, to) =>
     client
       .from('orders')
       .select('*')
-      .gte('created_at', startIso)
-      .lte('created_at', endIso)
       .or('is_monthly_archived.eq.false,is_monthly_archived.is.null')
+      .lte('created_at', cutoffIso)
       .order('created_at', { ascending: false })
       .order('id', { ascending: false })
       .range(from, to)
@@ -532,18 +602,163 @@ async function fetchPaginatedMonthlyExportOrders(
       client
         .from('orders')
         .select('*')
-        .gte('created_at', startIso)
-        .lte('created_at', endIso)
+        .or('is_archived.eq.false,is_archived.is.null')
+        .lte('created_at', cutoffIso)
         .order('created_at', { ascending: false })
         .order('id', { ascending: false })
         .range(from, to)
     );
-    if (!result.error && Array.isArray(result.data)) {
-      result.data = result.data.filter((o: any) => !o.is_monthly_archived);
-    }
   }
 
   return result;
+}
+
+const ARCHIVE_MAX_ATTEMPTS = 3;
+
+function waitMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function archiveShiftRecordsWithRetry(
+  client: NonNullable<typeof supabase>,
+  cutoffIso: string,
+  shiftId: string
+): Promise<void> {
+  let lastError: any = null;
+
+  for (let attempt = 1; attempt <= ARCHIVE_MAX_ATTEMPTS; attempt++) {
+    try {
+      const { error: ordArchErr } = await client
+        .from('orders')
+        .update({ is_archived: true, shift_id: shiftId })
+        .or('is_archived.eq.false,is_archived.is.null')
+        .lte('created_at', cutoffIso);
+      if (ordArchErr) throw ordArchErr;
+
+      const { error: expArchErr } = await client
+        .from('expenses')
+        .update({ is_archived: true, shift_id: shiftId })
+        .or('is_archived.eq.false,is_archived.is.null')
+        .lte('created_at', cutoffIso);
+      if (expArchErr) throw expArchErr;
+
+      const { count: remainingOrders, error: ordVerifyErr } = await client
+        .from('orders')
+        .select('id', { count: 'exact', head: true })
+        .or('is_archived.eq.false,is_archived.is.null')
+        .lte('created_at', cutoffIso);
+      if (ordVerifyErr) throw ordVerifyErr;
+      if ((remainingOrders ?? 0) > 0) {
+        throw new Error(`تبقى ${remainingOrders} طلب غير مؤرشف في قاعدة البيانات`);
+      }
+
+      const { count: remainingExpenses, error: expVerifyErr } = await client
+        .from('expenses')
+        .select('id', { count: 'exact', head: true })
+        .or('is_archived.eq.false,is_archived.is.null')
+        .lte('created_at', cutoffIso);
+      if (expVerifyErr) throw expVerifyErr;
+      if ((remainingExpenses ?? 0) > 0) {
+        throw new Error(`تبقى ${remainingExpenses} مصروف غير مؤرشف في قاعدة البيانات`);
+      }
+
+      return;
+    } catch (err: any) {
+      lastError = err;
+      console.warn(
+        `[StoreContext] Shift archive/verify attempt ${attempt}/${ARCHIVE_MAX_ATTEMPTS} failed:`,
+        err
+      );
+      if (attempt < ARCHIVE_MAX_ATTEMPTS) {
+        await waitMs(500 * attempt);
+      }
+    }
+  }
+
+  const msg = lastError?.message || String(lastError || 'خطأ غير معروف');
+  throw new Error(`تعذر إتمام أرشفة الوردية والتحقق منها بعد ${ARCHIVE_MAX_ATTEMPTS} محاولات: ${msg}`);
+}
+
+async function archiveMonthlyRecordsWithRetry(
+  client: NonNullable<typeof supabase>,
+  cutoffIso: string
+): Promise<void> {
+  let lastError: any = null;
+
+  for (let attempt = 1; attempt <= ARCHIVE_MAX_ATTEMPTS; attempt++) {
+    try {
+      let hasMonthlyColumn = true;
+
+      const { error: ordersArchErr } = await client
+        .from('orders')
+        .update({ is_archived: true, is_monthly_archived: true })
+        .or('is_monthly_archived.eq.false,is_monthly_archived.is.null')
+        .lte('created_at', cutoffIso);
+
+      if (ordersArchErr) {
+        if (isMissingColumnError(ordersArchErr, 'is_monthly_archived')) {
+          hasMonthlyColumn = false;
+          const { error: fallbackArchErr } = await client
+            .from('orders')
+            .update({ is_archived: true })
+            .or('is_archived.eq.false,is_archived.is.null')
+            .lte('created_at', cutoffIso);
+          if (fallbackArchErr) throw fallbackArchErr;
+        } else {
+          throw ordersArchErr;
+        }
+      }
+
+      const { error: expensesArchErr } = await client
+        .from('expenses')
+        .update({ is_archived: true })
+        .or('is_archived.eq.false,is_archived.is.null')
+        .lte('created_at', cutoffIso);
+      if (expensesArchErr) throw expensesArchErr;
+
+      const ordersVerifyQuery = hasMonthlyColumn
+        ? client
+            .from('orders')
+            .select('id', { count: 'exact', head: true })
+            .or('is_monthly_archived.eq.false,is_monthly_archived.is.null')
+            .lte('created_at', cutoffIso)
+        : client
+            .from('orders')
+            .select('id', { count: 'exact', head: true })
+            .or('is_archived.eq.false,is_archived.is.null')
+            .lte('created_at', cutoffIso);
+
+      const { count: remainingOrders, error: ordVerifyErr } = await ordersVerifyQuery;
+      if (ordVerifyErr) throw ordVerifyErr;
+      if ((remainingOrders ?? 0) > 0) {
+        throw new Error(`تبقى ${remainingOrders} طلب غير مؤرشف في قاعدة البيانات`);
+      }
+
+      const { count: remainingExpenses, error: expVerifyErr } = await client
+        .from('expenses')
+        .select('id', { count: 'exact', head: true })
+        .or('is_archived.eq.false,is_archived.is.null')
+        .lte('created_at', cutoffIso);
+      if (expVerifyErr) throw expVerifyErr;
+      if ((remainingExpenses ?? 0) > 0) {
+        throw new Error(`تبقى ${remainingExpenses} مصروف غير مؤرشف في قاعدة البيانات`);
+      }
+
+      return;
+    } catch (err: any) {
+      lastError = err;
+      console.warn(
+        `[StoreContext] Monthly archive/verify attempt ${attempt}/${ARCHIVE_MAX_ATTEMPTS} failed:`,
+        err
+      );
+      if (attempt < ARCHIVE_MAX_ATTEMPTS) {
+        await waitMs(500 * attempt);
+      }
+    }
+  }
+
+  const msg = lastError?.message || String(lastError || 'خطأ غير معروف');
+  throw new Error(`تعذر إتمام أرشفة بيانات الشهر والتحقق منها بعد ${ARCHIVE_MAX_ATTEMPTS} محاولات: ${msg}`);
 }
 
 async function fetchPaginatedExpenses(
@@ -2375,11 +2590,8 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     return localStorage.getItem(STORAGE_KEYS.SHIFT_RESET_TIMESTAMP) || new Date(0).toISOString();
   });
 
-  // Daily orders (active non-archived orders created within today's Africa/Cairo calendar date)
-  const dailyOrders = orders.filter((o) => {
-    if (o.is_archived || o.is_monthly_archived) return false;
-    return isSameCairoDay(o.created_at);
-  });
+  // Active unarchived shift orders across the whole shared Cashier screen
+  const dailyOrders = orders.filter((o) => !o.is_archived && !o.is_monthly_archived);
 
   const [activeReceiptOrder, setActiveReceiptOrder] = useState<Order | null>(null);
 
@@ -2781,10 +2993,8 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     localStorage.setItem(STORAGE_KEYS.EXPENSES, JSON.stringify(expenses));
   }, [expenses]);
 
-  const dailyExpenses = expenses.filter((exp) => {
-    if (exp.is_archived) return false;
-    return isSameCairoDay(exp.created_at);
-  });
+  // Active unarchived shift expenses across the whole shared Cashier screen
+  const dailyExpenses = expenses.filter((exp) => !exp.is_archived);
 
   const addExpense = (newExp: Omit<Expense, 'id' | 'created_at'>) => {
     const parsedAmount = parseValidAmount(newExp.amount, { min: 0.01, max: MAX_MONEY_AMOUNT });
@@ -2989,19 +3199,18 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     [mergeFetchedOrders, updateOrdersState]
   );
 
-  // Full-month preview for Owner Export confirmation modal (independent of active periodFilter)
+  // Full unarchived export preview for Owner Export confirmation modal (exact same cutoffIso scope as Excel & archive)
   const getMonthlyExportPreview = useCallback(async () => {
     const nowMs = Date.now();
     const cutoffIso = new Date(nowMs).toISOString();
-    const { startIso: startOfMonthIso, endIso: endOfMonthIso } = getCairoMonthBoundsIso(nowMs);
-    const queryEndIso =
-      new Date(endOfMonthIso).getTime() < nowMs ? endOfMonthIso : cutoffIso;
 
     if (!supabase) {
       const monthOrders = orders.filter(
-        (o) => !o.is_monthly_archived && isSameCairoMonth(o.created_at, nowMs)
+        (o) => !o.is_monthly_archived && new Date(o.created_at).getTime() <= nowMs
       );
-      const activeExp = expenses.filter((e) => !e.is_archived);
+      const activeExp = expenses.filter(
+        (e) => !e.is_archived && new Date(e.created_at).getTime() <= nowMs
+      );
       return {
         totalOrders: monthOrders.length,
         totalRevenue: roundMoney(
@@ -3015,8 +3224,8 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
 
     const [ordersRes, expensesRes] = await Promise.all([
-      fetchPaginatedMonthlyExportOrders(supabase, startOfMonthIso, queryEndIso),
-      fetchPaginatedExpenses(supabase, { lteIso: queryEndIso }),
+      fetchPaginatedMonthlyExportOrders(supabase, cutoffIso),
+      fetchPaginatedExpenses(supabase, { lteIso: cutoffIso }),
     ]);
 
     if (ordersRes.error) {
@@ -3046,6 +3255,79 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   const currentShiftId = `shift-${getCairoDateKey(new Date())}`;
 
+  const applyLocalShiftArchive = useCallback(
+    (
+      cutoffIso: string,
+      report: ShiftReport,
+      archivedOrdersCount: number,
+      archivedExpensesCount: number
+    ) => {
+      const cutoffMs = new Date(cutoffIso).getTime();
+
+      updateOrdersState(
+        (prev) =>
+          prev.map((o) =>
+            !o.is_archived && new Date(o.created_at).getTime() <= cutoffMs
+              ? { ...o, is_archived: true, shift_id: report.id }
+              : o
+          ),
+        'endShiftAndReconcile:archiveByCutoff'
+      );
+      invalidateCache('orders');
+
+      setExpenses((prev) =>
+        prev.map((exp) =>
+          !exp.is_archived && new Date(exp.created_at).getTime() <= cutoffMs
+            ? { ...exp, is_archived: true, shift_id: report.id }
+            : exp
+        )
+      );
+      invalidateCache('expenses');
+
+      setLastShiftReset(cutoffIso);
+      localStorage.setItem(STORAGE_KEYS.SHIFT_RESET_TIMESTAMP, cutoffIso);
+
+      const discrepancy = report.discrepancy;
+      showToast(
+        language === 'ar'
+          ? `تم إنهاء الوردية (${report.cashier_name}) وأرشفة ${archivedOrdersCount} طلب و ${archivedExpensesCount} مصروف. الفارق: ${discrepancy >= 0 ? `+${discrepancy}` : discrepancy} ج.م`
+          : `Shift ended (${report.cashier_name}): ${archivedOrdersCount} orders & ${archivedExpensesCount} expenses archived. Discrepancy: ${discrepancy >= 0 ? `+${discrepancy}` : discrepancy} EGP`,
+        discrepancy === 0 ? 'success' : discrepancy > 0 ? 'info' : 'warning'
+      );
+    },
+    [language, updateOrdersState]
+  );
+
+  const retryShiftArchive = async ({
+    cutoffIso,
+    report,
+    archivedOrdersCount = report.total_orders_count,
+    archivedExpensesCount = 0,
+  }: {
+    cutoffIso: string;
+    report: ShiftReport;
+    archivedOrdersCount?: number;
+    archivedExpensesCount?: number;
+  }): Promise<ShiftReport> => {
+    if (supabase) {
+      try {
+        await archiveShiftRecordsWithRetry(supabase, cutoffIso, report.id);
+      } catch (err: any) {
+        const errMsg = err?.message || 'فشل أرشفة بيانات الوردية';
+        showToast(errMsg, 'error');
+        throw new ShiftArchiveRetryError(errMsg, {
+          cutoffIso,
+          report,
+          archivedOrdersCount,
+          archivedExpensesCount,
+        });
+      }
+    }
+
+    applyLocalShiftArchive(cutoffIso, report, archivedOrdersCount, archivedExpensesCount);
+    return report;
+  };
+
   const endShiftAndReconcile = async (
     cashierReportedCash: number,
     cashierName: string,
@@ -3056,33 +3338,61 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       throw new Error(language === 'ar' ? 'قيمة النقدية المدخلة غير صالحة' : 'Invalid counted cash amount');
     }
 
-    // Capture exact action timestamp & explicit IDs BEFORE any async operation
+    // Capture exact cutoff timestamp BEFORE any query
     const actionStartMs = Date.now();
-    const actionEndIso = new Date(actionStartMs).toISOString();
+    const cutoffIso = new Date(actionStartMs).toISOString();
     const { startIso: startOfCairoTodayIso } = getCairoDayBoundsIso(actionStartMs);
     const closingCashier = cashierName.trim() || currentUser?.name || 'Cashier';
 
-    // Capture ONLY unarchived Cairo-today orders created <= actionStartMs belonging to this closing cashier
-    // Orders created during/after the click, by other staff, or from public storefront are never touched.
-    const targetOrders = orders.filter((o) => {
-      if (o.is_archived || o.is_monthly_archived) return false;
-      if (!isSameCairoDay(o.created_at, actionStartMs)) return false;
-      if (new Date(o.created_at).getTime() > actionStartMs) return false;
-      return (o.staff_name || '').trim() === closingCashier;
-    });
-    const targetOrderIds = targetOrders.map((o) => o.id);
-    const targetOrderIdSet = new Set(targetOrderIds);
+    let targetOrders: Array<{
+      id: string;
+      total: number;
+      status: string;
+      payment_method: string;
+      created_at: string;
+    }> = [];
+    let targetExpenses: Expense[] = [];
 
-    // Capture ONLY unarchived Cairo-today expenses created <= actionStartMs belonging to this closing cashier
-    const targetExpenses = expenses.filter((e) => {
-      if (e.is_archived) return false;
-      if (!isSameCairoDay(e.created_at, actionStartMs)) return false;
-      if (new Date(e.created_at).getTime() > actionStartMs) return false;
-      const expStaff = (e.staff_name || e.cashier_name || '').trim();
-      return expStaff === closingCashier;
-    });
-    const targetExpenseIds = targetExpenses.map((e) => e.id);
-    const targetExpenseIdSet = new Set(targetExpenseIds);
+    if (supabase) {
+      const [ordersRes, expensesRes] = await Promise.all([
+        fetchPaginatedShiftCloseOrders(supabase, cutoffIso),
+        fetchPaginatedExpenses(supabase, { lteIso: cutoffIso }),
+      ]);
+
+      if (ordersRes.error || !Array.isArray(ordersRes.data)) {
+        const msg = `تعذر تحميل طلبات الوردية من قاعدة البيانات: ${ordersRes.error?.message || 'استجابة غير صالحة'}`;
+        showToast(msg, 'error');
+        throw new Error(msg);
+      }
+
+      if (expensesRes.error || !Array.isArray(expensesRes.data)) {
+        const msg = `تعذر تحميل مصروفات الوردية من قاعدة البيانات: ${expensesRes.error?.message || 'استجابة غير صالحة'}`;
+        showToast(msg, 'error');
+        throw new Error(msg);
+      }
+
+      targetOrders = ordersRes.data.map((o: any) => ({
+        id: String(o.id),
+        total: roundMoney(o.total),
+        status: String(o.status),
+        payment_method: String(o.payment_method),
+        created_at: String(o.created_at),
+      }));
+      targetExpenses = expensesRes.data;
+    } else {
+      targetOrders = orders
+        .filter((o) => !o.is_archived && !o.is_monthly_archived && new Date(o.created_at).getTime() <= actionStartMs)
+        .map((o) => ({
+          id: o.id,
+          total: roundMoney(o.total),
+          status: o.status,
+          payment_method: o.payment_method,
+          created_at: o.created_at,
+        }));
+      targetExpenses = expenses.filter(
+        (e) => !e.is_archived && new Date(e.created_at).getTime() <= actionStartMs
+      );
+    }
 
     const validShiftOrders = targetOrders.filter((o) => o.status !== 'cancelled');
 
@@ -3105,13 +3415,22 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     const systemExpectedCash = roundMoney(Math.max(0, cashSales - expensesTotal));
     const discrepancy = roundMoney(validatedCash.value - systemExpectedCash);
 
+    const allTimestamps = [
+      ...targetOrders.map((o) => new Date(o.created_at).getTime()),
+      ...targetExpenses.map((e) => new Date(e.created_at).getTime()),
+    ].filter((t) => Number.isFinite(t));
+    const shiftStartIso =
+      allTimestamps.length > 0
+        ? new Date(Math.min(...allTimestamps)).toISOString()
+        : startOfCairoTodayIso;
+
     const cairoKeyShort = getCairoDateKey(actionStartMs).slice(5).replace('-', '');
     const report: ShiftReport = {
       id: generateUuid(),
       shift_number: `SHIFT-${cairoKeyShort}-${Math.floor(100 + Math.random() * 900)}`,
       cashier_name: closingCashier,
-      start_time: startOfCairoTodayIso,
-      end_time: actionEndIso,
+      start_time: shiftStartIso,
+      end_time: cutoffIso,
       total_orders_count: validShiftOrders.length,
       total_sales: totalSales,
       cash_sales: cashSales,
@@ -3121,7 +3440,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       cashier_reported_cash: validatedCash.value,
       discrepancy,
       notes,
-      created_at: actionEndIso,
+      created_at: cutoffIso,
     };
 
     // Save shift report to Supabase FIRST before archiving orders/expenses
@@ -3158,83 +3477,89 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         );
         throw repErr;
       }
-
-      // Archive ONLY pre-captured explicit order IDs in chunks
-      for (const idChunk of chunkArray(targetOrderIds, 150)) {
-        const { error: ordArchErr } = await supabase
-          .from('orders')
-          .update({ is_archived: true, shift_id: report.id })
-          .in('id', idChunk);
-        if (ordArchErr) {
-          console.error('[StoreContext] Failed archiving shift orders by IDs:', ordArchErr);
-          throw ordArchErr;
-        }
-      }
-
-      // Archive ONLY pre-captured explicit expense IDs in chunks
-      for (const idChunk of chunkArray(targetExpenseIds, 150)) {
-        const { error: expArchErr } = await supabase
-          .from('expenses')
-          .update({ is_archived: true, shift_id: report.id })
-          .in('id', idChunk);
-        if (expArchErr) {
-          console.error('[StoreContext] Failed archiving shift expenses by IDs:', expArchErr);
-          throw expArchErr;
-        }
-      }
     }
 
+    // Persist shift report locally immediately so retry never duplicates it
     setShiftReports((prev) => [report, ...prev]);
     invalidateCache('shift_reports');
 
-    // Update local state strictly for the captured ID sets only
-    if (targetOrderIdSet.size > 0) {
-      updateOrdersState(
-        (prev) =>
-          prev.map((o) =>
-            targetOrderIdSet.has(o.id) ? { ...o, is_archived: true, shift_id: report.id } : o
-          ),
-        'endShiftAndReconcile:archiveCapturedOrders'
-      );
-      invalidateCache('orders');
+    if (supabase) {
+      try {
+        await archiveShiftRecordsWithRetry(supabase, cutoffIso, report.id);
+      } catch (err: any) {
+        const errMsg = err?.message || 'فشل أرشفة بيانات الوردية';
+        showToast(errMsg, 'error');
+        throw new ShiftArchiveRetryError(errMsg, {
+          cutoffIso,
+          report,
+          archivedOrdersCount: targetOrders.length,
+          archivedExpensesCount: targetExpenses.length,
+        });
+      }
     }
 
-    if (targetExpenseIdSet.size > 0) {
-      setExpenses((prev) =>
-        prev.map((exp) =>
-          targetExpenseIdSet.has(exp.id) ? { ...exp, is_archived: true, shift_id: report.id } : exp
-        )
-      );
-      invalidateCache('expenses');
-    }
-
-    setLastShiftReset(actionEndIso);
-    localStorage.setItem(STORAGE_KEYS.SHIFT_RESET_TIMESTAMP, actionEndIso);
-
-    showToast(
-      language === 'ar'
-        ? `تم إنهاء الوردية (${closingCashier}) وأرشفة ${targetOrderIds.length} طلب و ${targetExpenseIds.length} مصروف. الفارق: ${discrepancy >= 0 ? `+${discrepancy}` : discrepancy} ج.م`
-        : `Shift ended (${closingCashier}): ${targetOrderIds.length} orders & ${targetExpenseIds.length} expenses archived. Discrepancy: ${discrepancy >= 0 ? `+${discrepancy}` : discrepancy} EGP`,
-      discrepancy === 0 ? 'success' : discrepancy > 0 ? 'info' : 'warning'
-    );
-
+    applyLocalShiftArchive(cutoffIso, report, targetOrders.length, targetExpenses.length);
     return report;
   };
 
+  const applyLocalMonthlyArchive = useCallback(
+    (cutoffIso: string, summary: MonthlyExportSummary) => {
+      const cutoffMs = new Date(cutoffIso).getTime();
+
+      updateOrdersState(
+        (prev) =>
+          prev.map((o) =>
+            new Date(o.created_at).getTime() <= cutoffMs
+              ? { ...o, is_archived: true, is_monthly_archived: true }
+              : o
+          ),
+        'exportAndResetMonthlyData:archiveByCutoff'
+      );
+      invalidateCache('orders');
+
+      setExpenses((prev) =>
+        prev.map((e) =>
+          new Date(e.created_at).getTime() <= cutoffMs ? { ...e, is_archived: true } : e
+        )
+      );
+      invalidateCache('expenses');
+
+      showToast(
+        language === 'ar'
+          ? `تمت أرشفة ${summary.totalOrders} طلب و ${summary.totalExpensesCount} مصروف`
+          : `Archived ${summary.totalOrders} orders & ${summary.totalExpensesCount} expenses`,
+        'success'
+      );
+    },
+    [language, updateOrdersState]
+  );
+
+  const retryMonthlyArchive = async ({
+    cutoffIso,
+    summary,
+  }: {
+    cutoffIso: string;
+    summary: MonthlyExportSummary;
+  }): Promise<MonthlyExportSummary> => {
+    if (supabase) {
+      try {
+        await archiveMonthlyRecordsWithRetry(supabase, cutoffIso);
+      } catch (err: any) {
+        const errMsg = err?.message || 'تعذر إتمام أرشفة بيانات الشهر';
+        showToast(errMsg, 'error');
+        throw new MonthlyArchiveRetryError(errMsg, { cutoffIso, summary });
+      }
+    }
+
+    applyLocalMonthlyArchive(cutoffIso, summary);
+    return summary;
+  };
+
   // 8. Owner: Export & Archive Monthly Data (Multi-Sheet .xlsx; full .range() pagination; strict Arabic error abort)
-  const exportAndResetMonthlyData = async (): Promise<{
-    bestSeller: Product | null;
-    totalOrders: number;
-    totalSales: number;
-    totalExpensesCount: number;
-    totalExpensesAmount: number;
-  }> => {
+  const exportAndResetMonthlyData = async (): Promise<MonthlyExportSummary> => {
     const actionStartMs = Date.now();
     const cutoffIso = new Date(actionStartMs).toISOString();
-    const { monthKey: monthStr, startIso: startOfMonthIso, endIso: endOfMonthIso } =
-      getCairoMonthBoundsIso(actionStartMs);
-    const queryEndIso =
-      new Date(endOfMonthIso).getTime() < actionStartMs ? endOfMonthIso : cutoffIso;
+    const { monthKey: monthStr } = getCairoMonthBoundsIso(actionStartMs);
 
     let monthOrders: Order[] = [];
     let monthItems: any[] = [];
@@ -3243,11 +3568,10 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
     if (supabase) {
       try {
-        // Page 1..N of orders for this month (excluding already monthly-archived rows)
+        // Page 1..N of ALL un-monthly-archived orders up to cutoffIso (matches archive filter 100%)
         const { data: dbOrders, error: ordErr } = await fetchPaginatedMonthlyExportOrders(
           supabase,
-          startOfMonthIso,
-          queryEndIso
+          cutoffIso
         );
 
         if (ordErr || !Array.isArray(dbOrders)) {
@@ -3281,9 +3605,9 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           order_date: orderMap.get(String(item.order_id))?.date || '',
         }));
 
-        // Page 1..N of ALL unarchived expenses up to actionStartMs
+        // Page 1..N of ALL unarchived expenses up to cutoffIso
         const { data: dbExpenses, error: expErr } = await fetchPaginatedExpenses(supabase, {
-          lteIso: queryEndIso,
+          lteIso: cutoffIso,
         });
 
         if (expErr || !Array.isArray(dbExpenses)) {
@@ -3294,10 +3618,9 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
         allUnarchivedExpenses = dbExpenses;
 
-        // Page 1..N of shift_reports for this Cairo month
+        // Page 1..N of shift_reports up to cutoffIso
         const { data: dbShifts, error: shiftsErr } = await fetchPaginatedShiftReports(supabase, {
-          startIso: startOfMonthIso,
-          endIso: queryEndIso,
+          endIso: cutoffIso,
         });
 
         if (shiftsErr || !Array.isArray(dbShifts)) {
@@ -3316,11 +3639,9 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         throw fetchErr;
       }
     } else {
-      monthOrders = orders.filter((o) => {
-        if (o.is_monthly_archived) return false;
-        if (!isSameCairoMonth(o.created_at, actionStartMs)) return false;
-        return new Date(o.created_at).getTime() <= actionStartMs;
-      });
+      monthOrders = orders.filter(
+        (o) => !o.is_monthly_archived && new Date(o.created_at).getTime() <= actionStartMs
+      );
       monthItems = monthOrders.flatMap((o) =>
         o.items.map((i) => ({
           ...i,
@@ -3332,8 +3653,8 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       allUnarchivedExpenses = expenses.filter(
         (e) => !e.is_archived && new Date(e.created_at).getTime() <= actionStartMs
       );
-      monthShifts = shiftReports.filter((sr) =>
-        isSameCairoMonth(sr.created_at || sr.end_time, actionStartMs)
+      monthShifts = shiftReports.filter(
+        (sr) => new Date(sr.created_at || sr.end_time).getTime() <= actionStartMs
       );
     }
 
@@ -3371,39 +3692,31 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       allUnarchivedExpenses.reduce((sum, e) => sum + (Number(e.amount) || 0), 0)
     );
 
-    // Track ONLY the exact IDs actually written into the Excel workbook
-    const writtenOrderIds: string[] = [];
-    const writtenExpenseIds: string[] = [];
-
     // Build Multi-Sheet Excel (.xlsx) with Formula-Injection Sanitization FIRST
     try {
       const wb = XLSX.utils.book_new();
 
-      const ordersSheetData: Record<string, string | number>[] = [];
-      for (const o of monthOrders) {
-        ordersSheetData.push({
-          'Order #': sanitizeExcelCell(o.order_number),
-          'Date & Time': sanitizeExcelCell(new Date(o.created_at).toLocaleString()),
-          'Staff / Cashier': sanitizeExcelCell(o.staff_name || 'N/A'),
-          'Type': sanitizeExcelCell(o.order_type),
-          'Customer Name': sanitizeExcelCell(o.customer_name),
-          'Customer Phone': sanitizeExcelCell(o.customer_phone),
-          'Table / Address': sanitizeExcelCell(
-            o.table_number ? `Table #${o.table_number}` : o.delivery_address || 'Pickup'
-          ),
-          'Payment Method': o.payment_method === 'cod' ? 'Cash on Delivery' : 'InstaPay / Wallet',
-          'Sender Phone': sanitizeExcelCell(o.transfer_from_phone || ''),
-          'Transferred Amount': o.amount_transferred ?? '',
-          'Subtotal (EGP)': roundMoney(o.subtotal),
-          'Delivery Fee (EGP)': roundMoney(o.delivery_fee),
-          'Discount (EGP)': roundMoney(o.discount_total),
-          'Total (EGP)': roundMoney(o.total),
-          'Status': sanitizeExcelCell(o.status),
-          'Archived by Cashier': o.is_archived ? 'Yes' : 'No',
-          'Notes': sanitizeExcelCell(o.notes || ''),
-        });
-        writtenOrderIds.push(o.id);
-      }
+      const ordersSheetData: Record<string, string | number>[] = monthOrders.map((o) => ({
+        'Order #': sanitizeExcelCell(o.order_number),
+        'Date & Time': sanitizeExcelCell(new Date(o.created_at).toLocaleString()),
+        'Staff / Cashier': sanitizeExcelCell(o.staff_name || 'N/A'),
+        'Type': sanitizeExcelCell(o.order_type),
+        'Customer Name': sanitizeExcelCell(o.customer_name),
+        'Customer Phone': sanitizeExcelCell(o.customer_phone),
+        'Table / Address': sanitizeExcelCell(
+          o.table_number ? `Table #${o.table_number}` : o.delivery_address || 'Pickup'
+        ),
+        'Payment Method': o.payment_method === 'cod' ? 'Cash on Delivery' : 'InstaPay / Wallet',
+        'Sender Phone': sanitizeExcelCell(o.transfer_from_phone || ''),
+        'Transferred Amount': o.amount_transferred ?? '',
+        'Subtotal (EGP)': roundMoney(o.subtotal),
+        'Delivery Fee (EGP)': roundMoney(o.delivery_fee),
+        'Discount (EGP)': roundMoney(o.discount_total),
+        'Total (EGP)': roundMoney(o.total),
+        'Status': sanitizeExcelCell(o.status),
+        'Archived by Cashier': o.is_archived ? 'Yes' : 'No',
+        'Notes': sanitizeExcelCell(o.notes || ''),
+      }));
       const ordersWs = XLSX.utils.json_to_sheet(
         ordersSheetData.length > 0 ? ordersSheetData : [{ Message: 'No orders recorded for this month' }]
       );
@@ -3478,10 +3791,9 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       );
       XLSX.utils.book_append_sheet(wb, shiftsWs, 'Shifts Audit');
 
-      const expensesSheetData: Record<string, string | number>[] = [];
-      for (const exp of allUnarchivedExpenses) {
+      const expensesSheetData: Record<string, string | number>[] = allUnarchivedExpenses.map((exp) => {
         const d = new Date(exp.created_at);
-        expensesSheetData.push({
+        return {
           'التاريخ': sanitizeExcelCell(d.toLocaleDateString('ar-EG')),
           'الوقت': sanitizeExcelCell(d.toLocaleTimeString('ar-EG', { hour: '2-digit', minute: '2-digit' })),
           'البيان / الوصف': sanitizeExcelCell(exp.title),
@@ -3490,9 +3802,8 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           'الكاشير / الموظف': sanitizeExcelCell(exp.staff_name || exp.cashier_name || 'غير منسوب'),
           'ملاحظات': sanitizeExcelCell(exp.notes || ''),
           'مؤرشف': exp.is_archived ? 'نعم' : 'لا',
-        });
-        writtenExpenseIds.push(exp.id);
-      }
+        };
+      });
       const expensesWs = XLSX.utils.json_to_sheet(
         expensesSheetData.length > 0 ? expensesSheetData : [{ 'ملاحظة': 'لا توجد مصروفات غير مؤرشفة' }]
       );
@@ -3524,88 +3835,31 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       throw exportErr;
     }
 
-    // ONLY AFTER Excel build & download succeeded: archive ONLY the exact written IDs (zero .delete() on orders/order_items!)
+    const summary: MonthlyExportSummary = {
+      bestSeller,
+      totalOrders: monthOrders.length,
+      totalSales,
+      totalExpensesCount: allUnarchivedExpenses.length,
+      totalExpensesAmount,
+    };
+
+    // ONLY AFTER Excel build & download succeeded: archive via short filter-based updates up to cutoffIso (3x retries + count verification)
     if (supabase) {
       try {
-        console.info(`[StoreContext] Archiving ${writtenOrderIds.length} written orders and ${writtenExpenseIds.length} written expenses...`);
-
-        for (const idChunk of chunkArray(writtenOrderIds, 150)) {
-          const { error: ordersArchErr } = await supabase
-            .from('orders')
-            .update({ is_archived: true, is_monthly_archived: true })
-            .in('id', idChunk);
-
-          if (ordersArchErr) {
-            if (isMissingColumnError(ordersArchErr, 'is_monthly_archived')) {
-              console.warn('[StoreContext] Column is_monthly_archived missing; falling back to is_archived = true');
-              const { error: fallbackArchErr } = await supabase
-                .from('orders')
-                .update({ is_archived: true })
-                .in('id', idChunk);
-              if (fallbackArchErr) throw fallbackArchErr;
-            } else {
-              throw ordersArchErr;
-            }
-          }
-        }
-
-        for (const idChunk of chunkArray(writtenExpenseIds, 150)) {
-          const { error: expensesArchErr } = await supabase
-            .from('expenses')
-            .update({ is_archived: true })
-            .in('id', idChunk);
-          if (expensesArchErr) {
-            throw expensesArchErr;
-          }
-        }
+        console.info(
+          `[StoreContext] Archiving ${summary.totalOrders} orders and ${summary.totalExpensesCount} expenses up to ${cutoffIso}...`
+        );
+        await archiveMonthlyRecordsWithRetry(supabase, cutoffIso);
       } catch (err: any) {
         console.error('[StoreContext] Failed archiving monthly orders or expenses in Supabase:', err);
-        showToast(
-          `تم تنزيل الإكسيل، ولكن تعذر إكمال الأرشفة في قاعدة البيانات: ${err.message || err}`,
-          'error'
-        );
-        throw err;
+        const errMsg = `تم تنزيل الإكسيل، ولكن تعذر إكمال الأرشفة في قاعدة البيانات: ${err?.message || err}`;
+        showToast(errMsg, 'error');
+        throw new MonthlyArchiveRetryError(errMsg, { cutoffIso, summary });
       }
     }
 
-    // Update local state strictly for written explicit IDs (rows remain archived in memory/DB without deletion)
-    const writtenOrderIdSet = new Set(writtenOrderIds);
-    const writtenExpenseIdSet = new Set(writtenExpenseIds);
-
-    if (writtenOrderIdSet.size > 0) {
-      updateOrdersState(
-        (prev) =>
-          prev.map((o) =>
-            writtenOrderIdSet.has(o.id)
-              ? { ...o, is_archived: true, is_monthly_archived: true }
-              : o
-          ),
-        'exportAndResetMonthlyData:archiveWrittenOrders'
-      );
-      invalidateCache('orders');
-    }
-
-    if (writtenExpenseIdSet.size > 0) {
-      setExpenses((prev) =>
-        prev.map((e) => (writtenExpenseIdSet.has(e.id) ? { ...e, is_archived: true } : e))
-      );
-      invalidateCache('expenses');
-    }
-
-    showToast(
-      language === 'ar'
-        ? `تم تنزيل الإكسيل وأرشفة ${writtenOrderIds.length} طلب و ${writtenExpenseIds.length} مصروف بنجاح`
-        : `Excel downloaded: ${writtenOrderIds.length} orders & ${writtenExpenseIds.length} expenses archived`,
-      'success'
-    );
-
-    return {
-      bestSeller,
-      totalOrders: writtenOrderIds.length,
-      totalSales,
-      totalExpensesCount: writtenExpenseIds.length,
-      totalExpensesAmount,
-    };
+    applyLocalMonthlyArchive(cutoffIso, summary);
+    return summary;
   };
 
   // 8b. Owner: Export & Reset Shift Reports (.xlsx & DB cleanup for written shift_reports only)
@@ -3708,7 +3962,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     if (supabase && writtenShiftIds.length > 0) {
       try {
         console.info(`[StoreContext] Purging ${writtenShiftIds.length} exported shift_reports from Supabase...`);
-        for (const idChunk of chunkArray(writtenShiftIds, 150)) {
+        for (const idChunk of chunkArray(writtenShiftIds, 50)) {
           const { error: delErr } = await supabase
             .from('shift_reports')
             .delete()
@@ -4071,12 +4325,14 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         shiftReports,
         currentShiftId,
         endShiftAndReconcile,
+        retryShiftArchive,
         refetchShiftReports,
         exportAndResetShiftReports,
         loadCashierShiftData,
         loadOwnerPeriodData,
         getMonthlyExportPreview,
         exportAndResetMonthlyData,
+        retryMonthlyArchive,
         currentUser,
         isAuthLoading,
         login,

@@ -1,5 +1,9 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { useStore } from '../context/StoreContext';
+import {
+  useStore,
+  MonthlyArchiveRetryError,
+  MonthlyExportSummary,
+} from '../context/StoreContext';
 import { Logo } from './Logo';
 import { Product, CategoryType, OrderStatus, ProductVariantOption, VariantPriceMode } from '../types';
 import {
@@ -83,6 +87,7 @@ export const OwnerDashboard: React.FC = () => {
     loadOwnerPeriodData,
     getMonthlyExportPreview,
     exportAndResetMonthlyData,
+    retryMonthlyArchive,
     refetchShiftReports,
     exportAndResetShiftReports,
     updateOrderStatus,
@@ -143,8 +148,13 @@ export const OwnerDashboard: React.FC = () => {
 
   // Export Monthly Orders Modal Confirmation
   const [isExportModalOpen, setIsExportModalOpen] = useState(false);
-  const [exportedSummary, setExportedSummary] = useState<any>(null);
+  const [exportedSummary, setExportedSummary] = useState<MonthlyExportSummary | null>(null);
   const [isExporting, setIsExporting] = useState(false);
+  const [pendingMonthlyArchiveRetry, setPendingMonthlyArchiveRetry] = useState<{
+    cutoffIso: string;
+    summary: MonthlyExportSummary;
+    errorMessage: string;
+  } | null>(null);
   const [exportPreview, setExportPreview] = useState<{
     totalOrders: number;
     totalRevenue: number;
@@ -573,12 +583,45 @@ export const OwnerDashboard: React.FC = () => {
 
   const handleExecuteExportAndReset = async () => {
     setIsExporting(true);
+    setPendingMonthlyArchiveRetry(null);
     try {
       const result = await exportAndResetMonthlyData();
       setExportedSummary(result);
       void loadOwnerPeriodData(periodFilter);
-    } catch (err) {
+    } catch (err: any) {
       console.error('Export and reset error:', err);
+      if (err instanceof MonthlyArchiveRetryError || err?.isMonthlyArchiveRetryError) {
+        setPendingMonthlyArchiveRetry({
+          cutoffIso: err.cutoffIso,
+          summary: err.summary,
+          errorMessage: err.message,
+        });
+      }
+    } finally {
+      setIsExporting(false);
+    }
+  };
+
+  const handleRetryMonthlyArchive = async () => {
+    if (!pendingMonthlyArchiveRetry) return;
+    setIsExporting(true);
+    try {
+      const result = await retryMonthlyArchive({
+        cutoffIso: pendingMonthlyArchiveRetry.cutoffIso,
+        summary: pendingMonthlyArchiveRetry.summary,
+      });
+      setPendingMonthlyArchiveRetry(null);
+      setExportedSummary(result);
+      void loadOwnerPeriodData(periodFilter);
+    } catch (err: any) {
+      console.error('Retry monthly archive error:', err);
+      if (err instanceof MonthlyArchiveRetryError || err?.isMonthlyArchiveRetryError) {
+        setPendingMonthlyArchiveRetry({
+          cutoffIso: err.cutoffIso,
+          summary: err.summary,
+          errorMessage: err.message,
+        });
+      }
     } finally {
       setIsExporting(false);
     }
@@ -2639,7 +2682,76 @@ export const OwnerDashboard: React.FC = () => {
       {isExportModalOpen && (
         <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-2.5 sm:p-4">
           <div className="w-full max-w-[95vw] sm:max-w-md bg-white rounded-3xl p-4 sm:p-6 shadow-2xl border border-[#D4AF37]/40 space-y-4 max-h-[90vh] overflow-y-auto">
-            {!exportedSummary ? (
+            {pendingMonthlyArchiveRetry ? (
+              <div className="space-y-4">
+                <div className="flex items-center gap-3">
+                  <div className="p-3 rounded-2xl bg-rose-100 border border-rose-200 text-rose-700">
+                    <AlertTriangle className="w-6 h-6" />
+                  </div>
+                  <div>
+                    <h3
+                      className="text-base sm:text-lg font-bold text-[#2B140E]"
+                      style={{ fontFamily: language === 'ar' ? "'Cairo', sans-serif" : "'Cinzel', serif" }}
+                    >
+                      {language === 'ar' ? 'تم تنزيل الإكسيل — تعذرت الأرشفة' : 'Excel Downloaded — Archive Incomplete'}
+                    </h3>
+                    <p className="text-xs text-gray-500">
+                      {language === 'ar'
+                        ? 'تم تنزيل ملف الإكسيل بالفعل، ولن يتم تنزيله مرة أخرى عند إعادة المحاولة.'
+                        : 'Excel was already downloaded and will not be downloaded again on retry.'}
+                    </p>
+                  </div>
+                </div>
+
+                <div className="p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-800 font-semibold leading-relaxed">
+                  {pendingMonthlyArchiveRetry.errorMessage}
+                </div>
+
+                <div className="p-3 rounded-xl bg-[#FFFBF5] border border-[#D4AF37]/30 text-xs space-y-1">
+                  <div className="flex justify-between">
+                    <span>{language === 'ar' ? 'الطلبات المطلوب أرشفتها:' : 'Orders to Archive:'}</span>
+                    <span className="font-bold">{pendingMonthlyArchiveRetry.summary.totalOrders}</span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span>{language === 'ar' ? 'المصروفات المطلوب أرشفتها:' : 'Expenses to Archive:'}</span>
+                    <span className="font-bold">{pendingMonthlyArchiveRetry.summary.totalExpensesCount}</span>
+                  </div>
+                </div>
+
+                <div className="pt-2 flex items-center justify-end gap-2">
+                  <button
+                    onClick={() => {
+                      setPendingMonthlyArchiveRetry(null);
+                      setIsExportModalOpen(false);
+                    }}
+                    disabled={isExporting}
+                    className="px-4 py-2.5 rounded-xl text-xs font-bold text-gray-500 hover:bg-gray-100 disabled:opacity-50"
+                  >
+                    {t.close}
+                  </button>
+                  <button
+                    id="owner-retry-monthly-archive-btn"
+                    onClick={handleRetryMonthlyArchive}
+                    disabled={isExporting}
+                    className={`px-5 py-2.5 rounded-xl text-xs font-black text-[#1A0A06] shadow-md transition-all active:scale-95 flex items-center justify-center gap-1.5 ${
+                      isExporting ? 'opacity-60 cursor-not-allowed' : ''
+                    }`}
+                    style={{
+                      background: 'linear-gradient(135deg, #D4AF37 0%, #B8911F 100%)',
+                    }}
+                  >
+                    {isExporting ? (
+                      <>
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        <span>{language === 'ar' ? 'جارٍ إعادة الأرشفة...' : 'Retrying Archive...'}</span>
+                      </>
+                    ) : (
+                      <span>{language === 'ar' ? 'إعادة محاولة الأرشفة' : 'Retry Archive'}</span>
+                    )}
+                  </button>
+                </div>
+              </div>
+            ) : !exportedSummary ? (
               <div className="space-y-4">
                 <div className="flex items-center gap-3">
                   <div className="p-3 rounded-2xl bg-[#D4AF37]/20 border border-[#D4AF37]/40 text-[#2B140E]">
@@ -2674,13 +2786,13 @@ export const OwnerDashboard: React.FC = () => {
                   ) : (
                     <>
                       <div className="flex justify-between">
-                        <span>{language === 'ar' ? 'طلبات الشهر الحالي:' : 'Current Month Total Orders:'}</span>
+                        <span>{language === 'ar' ? 'الطلبات غير المؤرشفة المصدرة:' : 'Unarchived Orders to Export:'}</span>
                         <span className="font-bold">
                           {exportPreview ? exportPreview.totalOrders : currentMonthOrders.length}
                         </span>
                       </div>
                       <div className="flex justify-between">
-                        <span>{language === 'ar' ? 'إيرادات الشهر الحالي:' : 'Current Month Gross Revenue:'}</span>
+                        <span>{language === 'ar' ? 'إجمالي المبيعات المصدرة:' : 'Gross Revenue to Export:'}</span>
                         <span className="font-bold">
                           {(exportPreview ? exportPreview.totalRevenue : currentMonthRevenue).toFixed(2)} EGP
                         </span>
@@ -2696,8 +2808,8 @@ export const OwnerDashboard: React.FC = () => {
                   )}
                   <p className="text-[11px] text-amber-900 bg-amber-50 p-2.5 rounded-lg border border-amber-200 mt-1 leading-relaxed">
                     {language === 'ar'
-                      ? 'سيتم توليد ملف إكسيل (.xlsx) بأربع صفحات (الطلبات، تفاصيل الأصناف، تقارير الورديات، جميع المصروفات غير المؤرشفة) وبدء التنزيل فوراً. وفقط بعد بدء التنزيل، سيتم أرشفة طلبات الشهر وكافة المصروفات (is_archived = true) مع بقائها محفوظة بأمان في قاعدة البيانات.'
-                      : 'Generates a multi-sheet Excel (.xlsx) file (Orders, Order Items, Shifts Audit, All Unarchived Expenses) and triggers download. Only after download begins, this month’s orders and active expenses are archived in the database (zero deletions).'}
+                      ? 'سيتم توليد ملف إكسيل (.xlsx) بأربع صفحات (الطلبات، تفاصيل الأصناف، تقارير الورديات، جميع المصروفات غير المؤرشفة) وبدء التنزيل فوراً. وفقط بعد بدء التنزيل، سيتم أرشفة كافة الطلبات والمصروفات غير المؤرشفة حتى لحظة التصدير مع بقائها محفوظة بأمان في قاعدة البيانات.'
+                      : 'Generates a multi-sheet Excel (.xlsx) file (Orders, Order Items, Shifts Audit, All Unarchived Expenses) and triggers download. Only after download begins, all unarchived orders and expenses up to this moment are archived in the database (zero deletions).'}
                   </p>
                 </div>
 
@@ -2765,6 +2877,7 @@ export const OwnerDashboard: React.FC = () => {
                   onClick={() => {
                     setIsExportModalOpen(false);
                     setExportedSummary(null);
+                    setPendingMonthlyArchiveRetry(null);
                   }}
                   className="w-full py-3 rounded-xl text-xs font-bold bg-[#2B140E] text-[#F7E7A9] hover:bg-[#1A0A06]"
                 >

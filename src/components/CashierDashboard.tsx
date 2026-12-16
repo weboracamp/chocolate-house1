@@ -1,5 +1,5 @@
 import React, { useState, useMemo, useEffect } from 'react';
-import { useStore } from '../context/StoreContext';
+import { useStore, ShiftArchiveRetryError } from '../context/StoreContext';
 import { Logo } from './Logo';
 import { OrderStatus, Expense, Product, OrderType, PaymentMethod, SelectedAddon, ProductVariantOption } from '../types';
 import { SizeKey } from '../utils/productSizes';
@@ -76,6 +76,7 @@ export const CashierDashboard: React.FC = () => {
     placeOrder,
     addExpense,
     endShiftAndReconcile,
+    retryShiftArchive,
     updateOrderStatus,
     setActiveReceiptOrder,
     currentUser,
@@ -199,8 +200,15 @@ export const CashierDashboard: React.FC = () => {
   const [shiftNotes, setShiftNotes] = useState('');
   const [shiftCompletedReport, setShiftCompletedReport] = useState<any>(null);
   const [isEndingShift, setIsEndingShift] = useState(false);
+  const [pendingShiftArchiveRetry, setPendingShiftArchiveRetry] = useState<{
+    cutoffIso: string;
+    report: any;
+    archivedOrdersCount: number;
+    archivedExpensesCount: number;
+    errorMessage: string;
+  } | null>(null);
 
-  // Financial Calculations for the Shift
+  // Financial Calculations for the Shared Shift Screen
   const validDailyOrders = dailyOrders.filter((o) => o.status !== 'cancelled');
   const totalRevenue = roundMoney(validDailyOrders.reduce((sum, o) => sum + o.total, 0));
 
@@ -223,32 +231,18 @@ export const CashierDashboard: React.FC = () => {
   // Expected Physical Drawer Cash: Cash Orders Sales - Cash Expenses (Digital payments excluded)
   const expectedPhysicalDrawerCash = roundMoney(Math.max(0, cashOrdersSales - totalShiftExpenses));
 
-  // Scoped Shift Close preview matching endShiftAndReconcile attribution rules
+  // Unfinished orders count (pending or preparing) across the shared screen for pre-close warning
+  const unfinishedShiftOrdersCount = dailyOrders.filter(
+    (o) => o.status === 'pending' || o.status === 'preparing'
+  ).length;
+
+  // Responsible cashier recorded on the shift report (never scopes which rows get archived)
   const closingCashierTarget = (
     closingStaffName.trim() ||
     activeStaffName.trim() ||
     currentUser?.name ||
     'Cashier'
   ).trim();
-  const closingCashierOrders = validDailyOrders.filter(
-    (o) => (o.staff_name || '').trim() === closingCashierTarget
-  );
-  const closingCashSales = roundMoney(
-    closingCashierOrders
-      .filter((o) => o.payment_method === 'cod')
-      .reduce((sum, o) => sum + o.total, 0)
-  );
-  const closingDigitalSales = roundMoney(
-    closingCashierOrders
-      .filter((o) => o.payment_method === 'instapay_wallet')
-      .reduce((sum, o) => sum + o.total, 0)
-  );
-  const closingExpensesTotal = roundMoney(
-    dailyExpenses
-      .filter((e) => (e.staff_name || e.cashier_name || '').trim() === closingCashierTarget)
-      .reduce((sum, e) => sum + (Number(e.amount) || 0), 0)
-  );
-  const closingExpectedCash = roundMoney(Math.max(0, closingCashSales - closingExpensesTotal));
 
   // POS Helper Functions
   const handleAddToPosCart = (
@@ -592,6 +586,7 @@ export const CashierDashboard: React.FC = () => {
     const staffToAttribute = closingStaffName.trim() || activeStaffName.trim() || currentUser?.name || 'Cashier';
 
     setIsEndingShift(true);
+    setPendingShiftArchiveRetry(null);
     try {
       const report = await endShiftAndReconcile(
         parsedCash.value,
@@ -599,8 +594,47 @@ export const CashierDashboard: React.FC = () => {
         shiftNotes.trim() || undefined
       );
       setShiftCompletedReport(report);
-    } catch (err) {
+      void loadCashierShiftData();
+    } catch (err: any) {
       console.error('Failed to end shift:', err);
+      if (err instanceof ShiftArchiveRetryError || err?.isShiftArchiveRetryError) {
+        setPendingShiftArchiveRetry({
+          cutoffIso: err.cutoffIso,
+          report: err.report,
+          archivedOrdersCount: err.archivedOrdersCount ?? 0,
+          archivedExpensesCount: err.archivedExpensesCount ?? 0,
+          errorMessage: err.message,
+        });
+      }
+    } finally {
+      setIsEndingShift(false);
+    }
+  };
+
+  const handleRetryShiftArchive = async () => {
+    if (!pendingShiftArchiveRetry) return;
+    setIsEndingShift(true);
+    try {
+      const report = await retryShiftArchive({
+        cutoffIso: pendingShiftArchiveRetry.cutoffIso,
+        report: pendingShiftArchiveRetry.report,
+        archivedOrdersCount: pendingShiftArchiveRetry.archivedOrdersCount,
+        archivedExpensesCount: pendingShiftArchiveRetry.archivedExpensesCount,
+      });
+      setPendingShiftArchiveRetry(null);
+      setShiftCompletedReport(report);
+      void loadCashierShiftData();
+    } catch (err: any) {
+      console.error('Retry shift archive failed:', err);
+      if (err instanceof ShiftArchiveRetryError || err?.isShiftArchiveRetryError) {
+        setPendingShiftArchiveRetry({
+          cutoffIso: err.cutoffIso,
+          report: err.report,
+          archivedOrdersCount: err.archivedOrdersCount ?? 0,
+          archivedExpensesCount: err.archivedExpensesCount ?? 0,
+          errorMessage: err.message,
+        });
+      }
     } finally {
       setIsEndingShift(false);
     }
@@ -2059,7 +2093,67 @@ export const CashierDashboard: React.FC = () => {
       {isShiftModalOpen && (
         <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-2.5 sm:p-4">
           <div className="w-full max-w-[95vw] sm:max-w-md bg-white rounded-3xl p-4 sm:p-6 shadow-2xl border border-[#D4AF37]/40 space-y-5 max-h-[90vh] overflow-y-auto">
-            {!shiftCompletedReport ? (
+            {pendingShiftArchiveRetry ? (
+              <div className="space-y-4">
+                <div className="flex items-center gap-3">
+                  <div className="p-2.5 rounded-2xl bg-rose-100 border border-rose-200 text-rose-700">
+                    <AlertTriangle className="w-6 h-6" />
+                  </div>
+                  <div>
+                    <h3
+                      className="text-base sm:text-lg font-bold text-[#2B140E]"
+                      style={{ fontFamily: language === 'ar' ? "'Cairo', sans-serif" : "'Cinzel', serif" }}
+                    >
+                      {language === 'ar' ? 'تعذر إتمام أرشفة الوردية' : 'Shift Archive Incomplete'}
+                    </h3>
+                    <p className="text-xs text-gray-500">
+                      {language === 'ar'
+                        ? `تم حفظ تقرير الوردية (${pendingShiftArchiveRetry.report.shift_number}) بنجاح، ولن يتم تكراره.`
+                        : `Shift report (${pendingShiftArchiveRetry.report.shift_number}) is already saved and will not be duplicated.`}
+                    </p>
+                  </div>
+                </div>
+
+                <div className="p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-800 leading-relaxed font-semibold">
+                  {pendingShiftArchiveRetry.errorMessage}
+                </div>
+
+                <div className="flex items-center justify-end gap-2 pt-1">
+                  <button
+                    type="button"
+                    disabled={isEndingShift}
+                    onClick={() => {
+                      setPendingShiftArchiveRetry(null);
+                      setIsShiftModalOpen(false);
+                    }}
+                    className="px-4 py-2.5 rounded-xl text-xs font-bold text-gray-500 hover:bg-gray-100 disabled:opacity-50"
+                  >
+                    {t.close}
+                  </button>
+                  <button
+                    type="button"
+                    id="retry-shift-archive-btn"
+                    disabled={isEndingShift}
+                    onClick={handleRetryShiftArchive}
+                    className={`px-5 py-2.5 rounded-xl text-xs font-black text-[#1A0A06] transition-all shadow-md active:scale-95 flex items-center justify-center gap-1.5 ${
+                      isEndingShift ? 'opacity-60 cursor-not-allowed' : ''
+                    }`}
+                    style={{
+                      background: 'linear-gradient(135deg, #D4AF37 0%, #B8911F 100%)',
+                    }}
+                  >
+                    {isEndingShift ? (
+                      <>
+                        <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                        <span>{language === 'ar' ? 'جارٍ إعادة الأرشفة...' : 'Retrying archive...'}</span>
+                      </>
+                    ) : (
+                      <span>{language === 'ar' ? 'إعادة محاولة الأرشفة' : 'Retry Archive'}</span>
+                    )}
+                  </button>
+                </div>
+              </div>
+            ) : !shiftCompletedReport ? (
               <form onSubmit={handleEndShiftSubmit} className="space-y-4">
                 <div className="flex items-center gap-3">
                   <div className="p-2.5 rounded-2xl bg-[#D4AF37]/20 border border-[#D4AF37]/40 text-[#2B140E]">
@@ -2078,28 +2172,48 @@ export const CashierDashboard: React.FC = () => {
                   </div>
                 </div>
 
-                {/* Expected physical summary scoped strictly to the closing cashier */}
+                {/* Expected physical summary for ALL active orders & expenses on the shared Cashier screen */}
                 <div className="p-3.5 rounded-xl bg-[#FFFBF5] border border-[#D4AF37]/30 space-y-1.5 text-xs">
                   <div className="flex justify-between text-[11px] font-bold text-[#8C6212] pb-1 border-b border-[#D4AF37]/20">
-                    <span>{language === 'ar' ? `وردية الكاشير: ${closingCashierTarget}` : `Shift for: ${closingCashierTarget}`}</span>
-                    <span>{closingCashierOrders.length} {language === 'ar' ? 'طلبات' : 'orders'}</span>
+                    <span>
+                      {language === 'ar'
+                        ? `إجمالي الشاشة (مسؤول الإغلاق: ${closingCashierTarget})`
+                        : `Whole Shift (Closed by: ${closingCashierTarget})`}
+                    </span>
+                    <span>{dailyOrders.length} {language === 'ar' ? 'طلبات' : 'orders'}</span>
                   </div>
                   <div className="flex justify-between">
-                    <span>Shift Cash Orders Sales:</span>
-                    <span className="font-bold font-mono">{closingCashSales.toFixed(2)} EGP</span>
+                    <span>{language === 'ar' ? 'مبيعات الكاش بالوردية:' : 'Shift Cash Orders Sales:'}</span>
+                    <span className="font-bold font-mono">{cashOrdersSales.toFixed(2)} EGP</span>
                   </div>
                   <div className="flex justify-between text-rose-600">
-                    <span>Minus Cash Expenses:</span>
-                    <span className="font-bold font-mono">-{closingExpensesTotal.toFixed(2)} EGP</span>
+                    <span>{language === 'ar' ? 'يخصم مصروفات الوردية:' : 'Minus Cash Expenses:'}</span>
+                    <span className="font-bold font-mono">-{totalShiftExpenses.toFixed(2)} EGP</span>
                   </div>
                   <div className="flex justify-between pt-1 border-t font-black text-[#2B140E]">
                     <span>{t.systemExpected}:</span>
-                    <span className="text-[#8C6212] font-mono">{closingExpectedCash.toFixed(2)} EGP</span>
+                    <span className="text-[#8C6212] font-mono">{expectedPhysicalDrawerCash.toFixed(2)} EGP</span>
                   </div>
-                  <p className="text-[10px] text-gray-400 italic">
-                    * Note: InstaPay/Digital payments ({closingDigitalSales.toFixed(2)} EGP) are received electronically and excluded from drawer cash. Only this cashier’s shift orders and expenses will be archived.
+                  <p className="text-[10px] text-gray-500 italic">
+                    {language === 'ar'
+                      ? `* ملاحظة: المدفوعات الإلكترونية (${digitalOrdersSales.toFixed(2)} ج.م) مستبعدة من نقدية الدرج. عند التأكيد سيتم تصفير الشاشة وأرشفة جميع الطلبات والمصروفات الحالية بالكامل.`
+                      : `* Note: InstaPay/Digital payments (${digitalOrdersSales.toFixed(2)} EGP) are excluded from drawer cash. Closing clears the entire shared screen and archives all active shift orders and expenses.`}
                   </p>
                 </div>
+
+                {unfinishedShiftOrdersCount > 0 && (
+                  <div
+                    id="cashier-unfinished-orders-warning"
+                    className="p-3 rounded-xl bg-amber-50 border border-amber-300 text-amber-900 text-xs font-bold flex items-start gap-2 leading-relaxed"
+                  >
+                    <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                    <span>
+                      {language === 'ar'
+                        ? `تنبيه: يوجد ${unfinishedShiftOrdersCount} طلب لا يزال قيد الانتظار أو التجهيز، وسيتم أرشفته مع إغلاق الوردية.`
+                        : `Warning: There are ${unfinishedShiftOrdersCount} pending or preparing orders that will also be archived on shift close.`}
+                    </span>
+                  </div>
+                )}
 
                 {/* Cashier Attributed to Closing the Shift */}
                 <div>
@@ -2238,6 +2352,7 @@ export const CashierDashboard: React.FC = () => {
                   onClick={() => {
                     setIsShiftModalOpen(false);
                     setShiftCompletedReport(null);
+                    setPendingShiftArchiveRetry(null);
                     setPhysicalCashInput('');
                     setShiftNotes('');
                   }}
